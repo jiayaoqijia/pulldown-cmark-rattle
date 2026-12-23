@@ -1,0 +1,8 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Theorems that other crates can import, as Rattle.pulldown_cmark.specs.Lemmas.NAME.
+-- The rows of tables: every first part of the events keeps them full so far.
+pub mod Rows
+-- The escapes of the HTML writer: a browser reads back the text, and no `<`, `>` or quote of the text is markup.
+pub mod Escapes

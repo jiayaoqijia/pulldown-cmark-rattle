@@ -4,14 +4,15 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.pulldown_cmark.crate.given use events-impl-Emitter-a-finish-given, inlines-given, lines-given, parse-given
+from Rattle.pulldown_cmark.crate.given use events-impl-Emitter-a-finish-given, lines-given
+from Rattle.pulldown_cmark.crate.given use events-impl-Emitter-a-close-given
 from Rattle.pulldown_cmark.crate.given use
     scan-blank_len-given, scan-has_byte-given, scan-run_len-given, scan-thematic_break-given
 from Rattle.pulldown_cmark.specs.Rules use blanks, count, has, only, run
 from RattleGenerated.Prelude use ⊤, ◌-◌, length, ◌+◌, ◌≡◌, ◌≤◌, ◌++◌, true, []
 from Rattle.pulldown_cmark.crate.given use
     html-escape_href-given, html-escape_html-given, html-first_space-given, html-push_all-given
-from Rattle.pulldown_cmark.specs.Writer use before_space, escape, go, piece, piece_href
+from Rattle.pulldown_cmark.specs.Writer use before_space, escape, go, piece, piece_href, position, same
 from Rattle.core.specs.Text.Str use IsBoundary
 from native.List use drop, take
 use Rattle.pulldown_cmark.crate.given as given
@@ -20,6 +21,13 @@ abbrev pub events-impl-Emitter-a-finish {𝓁} : events-impl-Emitter-a-finish-gi
 events-impl-Emitter-a-finish = record {
   loop-self = λ now. (now.self.text.now ≡ now.args.self.text.now)
       × (length now.self.stack + now.for-counter ≡ now.for-end);
+}
+
+abbrev pub events-impl-Emitter-a-close {𝓁} : events-impl-Emitter-a-close-given {𝓁, _}
+events-impl-Emitter-a-close = record {
+  loop-k = λ now. (now.self.old.text.now ≡ now.args.self.old.text.now) × (now.self.old.stack ≡ now.args.self.old.stack)
+      × (now.self.old.width ≡ now.args.self.old.width) × (now.self.old.inside ≡ true) × (now.self.old.count ≡ now.k)
+      × (now.k ≤ now.k-end) × (now.k-end ≡ now.self.old.width);
 }
 
 abbrev pub html-escape_href {𝓁} : html-escape_href-given {𝓁, _}
@@ -42,15 +50,16 @@ html-first_space = record {
 
 abbrev pub html-push_all {𝓁} : html-push_all-given {𝓁, _}
 html-push_all = record {
-  loop-event = λ now. now.out.old ++ go now.raw now.w.nl now.w.depth now.w.title now.event-iterator
-      ≡ now.args.out.old ++ go now.raw true 0 [] now.args.events.now;
+  loop-event = λ now. now.out.old
+        ++ go now.raw now.w.nl now.w.depth now.w.title now.w.head now.w.aligns now.w.cell now.w.names now.event-iterator
+      ≡ now.args.out.old ++ go now.raw true 0 [] true [] 0 [] now.args.events.now;
 }
 
 abbrev pub html-push_number-size {𝓁} : given.html-push_number-size-type {𝓁}
 html-push_number-size out n = n
 
-abbrev pub inlines {𝓁} : inlines-given {𝓁, _}
-inlines = record {
+abbrev pub items {𝓁} : given.items-given {𝓁, _}
+items = record {
   loop-it = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
   loop-n = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
   loop-j = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
@@ -65,9 +74,11 @@ lines = record {
   loop-v-measure = λ now. now.for-end - now.for-counter;
 }
 
-abbrev pub parse {𝓁} : parse-given {𝓁, _}
-parse = record {
+abbrev pub parse_ext {𝓁} : given.parse_ext-given {𝓁, _}
+parse_ext = record {
   loop-stack = λ now. now.em.text.now ≡ now.args.text.now;
+  loop-r = λ now. now.em.text.now ≡ now.args.text.now;
+  loop-cs = λ now. now.em.text.now ≡ now.args.text.now;
 }
 
 abbrev pub scan-run_len {𝓁} : scan-run_len-given {𝓁, _}
@@ -92,4 +103,15 @@ scan-thematic_break = record {
   loop-x = λ now. (only now.c now.x-iterator ≡ only now.c now.line.now)
       × (now.n + count now.c now.x-iterator ≡ count now.c now.line.now)
       × (now.n + length now.x-iterator ≤ length now.line.now);
+}
+
+abbrev pub html-same {𝓁} : given.html-same-given {𝓁, _}
+html-same = record {
+  loop-i = λ now. (length now.a.now ≡ length now.b.now)
+      × (same now.a.now now.b.now ≡ same (drop now.i now.a.now) (drop now.i now.b.now));
+}
+
+abbrev pub html-number {𝓁} : given.html-number-given {𝓁, _}
+html-number = record {
+  loop-k = λ now. (now.names.old ≡ now.args.names.old) × (position (take now.k now.names.old) now.name.now ≡ now.k);
 }

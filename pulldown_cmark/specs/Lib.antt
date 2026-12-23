@@ -3,6 +3,7 @@
 
 -- What the events are, and when a list of them is well nested.
 
+pub mod Lemmas
 pub mod Rules
 pub mod Writer
 
@@ -11,16 +12,17 @@ pub use Rattle.core.specs.Traits.Iterator.Remaining as remaining
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌,
-    ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ⊤, ◌&&◌,
+    ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from Rattle.core.specs.Text.Str use IsRange
 from Rattle.core.specs.Traits.Iterator use Lifted, Steps
 from Rattle.core.specs.Traits.Iterator.Ending use Remaining
 from Rattle.core.specs.Lemmas.Auto use auto
 from std.Option use none, some
 from Rattle.pulldown_cmark.types use
-    BlockQuote, Code, CodeBlock, Emphasis, End, HardBreak, Heading, Html, HtmlBlock, Image, InlineHtml, Item, Link,
-    Paragraph, Rule, SoftBreak, Start, Strong, Text, events-Event, events-Tag, events-TagEnd
+    BlockQuote, Code, CodeBlock, Emphasis, End, FootnoteDefinition, FootnoteReference, HardBreak, Heading, Html,
+    HtmlBlock, Image, InlineHtml, Item, Link, Paragraph, Rule, SoftBreak, Start, Strikethrough, Strong, Table,
+    TableCell, TableHead, TableRow, TaskListMarker, Text, events-Event, events-Tag, events-TagEnd
 from Rattle.pulldown_cmark.types use List as Listing
 
 -- The end that closes a tag.
@@ -37,6 +39,12 @@ end_of Emphasis = Emphasis
 end_of Strong = Strong
 end_of (Link _ _ _) = Link
 end_of (Image _ _ _) = Image
+end_of (Table _) = Table
+end_of TableHead = TableHead
+end_of TableRow = TableRow
+end_of TableCell = TableCell
+end_of Strikethrough = Strikethrough
+end_of (FootnoteDefinition _) = FootnoteDefinition
 
 -- A number for each end, different for different ends.
 abbrev pub code : events-TagEnd → ℕ
@@ -51,7 +59,13 @@ code Link = 7
 code Image = 8
 code (Listing false) = 9
 code (Listing true) = 10
-code (Heading level) = 11 + level
+code Table = 11
+code TableHead = 12
+code TableRow = 13
+code TableCell = 14
+code Strikethrough = 15
+code FootnoteDefinition = 16
+code (Heading level) = 17 + level
 
 -- One event, on the ends still to come, the innermost first.
 abbrev pub step : List events-TagEnd → events-Event → Option (List events-TagEnd)
@@ -65,6 +79,8 @@ step pending (InlineHtml _) = Some pending
 step pending SoftBreak = Some pending
 step pending HardBreak = Some pending
 step pending Rule = Some pending
+step pending (TaskListMarker _) = Some pending
+step pending (FootnoteReference _) = Some pending
 
 -- The events in turn: `None` once an end closes nothing or another tag.
 abbrev pub run : Option (List events-TagEnd) → List events-Event → Option (List events-TagEnd)
@@ -105,6 +121,129 @@ IsLeaf (InlineHtml _) = ⊤
 IsLeaf SoftBreak = ⊤
 IsLeaf HardBreak = ⊤
 IsLeaf Rule = ⊤
+IsLeaf (TaskListMarker _) = ⊤
+IsLeaf (FootnoteReference _) = ⊤
+
+-- ---- Rows of tables
+
+-- What a tag is to a table: 1 a table, 2 a row (the head too), 3 a cell, 0 anything else.
+abbrev pub table_part : events-Tag → ℕ
+table_part (Table _) = 1
+table_part TableHead = 2
+table_part TableRow = 2
+table_part TableCell = 3
+table_part Paragraph = 0
+table_part (Heading _) = 0
+table_part BlockQuote = 0
+table_part (CodeBlock _) = 0
+table_part HtmlBlock = 0
+table_part (Listing _) = 0
+table_part Item = 0
+table_part Emphasis = 0
+table_part Strong = 0
+table_part (Link _ _ _) = 0
+table_part (Image _ _ _) = 0
+table_part Strikethrough = 0
+table_part (FootnoteDefinition _) = 0
+
+-- The columns of a table: as many as it has alignments.
+abbrev pub columns : events-Tag → ℕ
+columns (Table aligns) = length aligns
+columns TableHead = 0
+columns TableRow = 0
+columns TableCell = 0
+columns Paragraph = 0
+columns (Heading _) = 0
+columns BlockQuote = 0
+columns (CodeBlock _) = 0
+columns HtmlBlock = 0
+columns (Listing _) = 0
+columns Item = 0
+columns Emphasis = 0
+columns Strong = 0
+columns (Link _ _ _) = 0
+columns (Image _ _ _) = 0
+columns Strikethrough = 0
+columns (FootnoteDefinition _) = 0
+
+-- What an end is to a table: 1 a table's, 2 a row's (the head's too), 0 anything else.
+abbrev pub table_end : events-TagEnd → ℕ
+table_end Table = 1
+table_end TableHead = 2
+table_end TableRow = 2
+table_end TableCell = 0
+table_end Paragraph = 0
+table_end (Heading _) = 0
+table_end BlockQuote = 0
+table_end CodeBlock = 0
+table_end HtmlBlock = 0
+table_end (Listing _) = 0
+table_end Item = 0
+table_end Emphasis = 0
+table_end Strong = 0
+table_end Link = 0
+table_end Image = 0
+table_end Strikethrough = 0
+table_end FootnoteDefinition = 0
+
+-- The most a `usize` holds.
+abbrev pub most : ℕ
+most = 18446744073709551615
+
+-- What the rows are checked with, from event to event: the columns of the open table, the cells of its open row so
+-- far, and whether a table is open. A table in a table, and a row of a table that ends with other than as many cells
+-- as the table has columns, stop the check.
+abbrev pub cells_open : ℕ × ℕ × Bool → events-Tag → Option (ℕ × ℕ × Bool)
+cells_open st tag = cond (eqb (table_part tag) 1) (cond st.2 None (Some (columns tag, 0, true)))
+    (cond (eqb (table_part tag) 2) (Some (st.0, 0, st.2))
+    (cond (eqb (table_part tag) 3) (Some (st.0, cond (ltb st.1 most) (st.1 + 1) st.1, st.2)) (Some st)))
+
+abbrev pub cells_close : ℕ × ℕ × Bool → events-TagEnd → Option (ℕ × ℕ × Bool)
+cells_close st tag = cond (eqb (table_end tag) 1) (Some (st.0, st.1, false))
+    (cond (eqb (table_end tag) 2) (cond (not st.2 || eqb st.1 st.0) (Some st) None) (Some st))
+
+abbrev pub cells_step : ℕ × ℕ × Bool → events-Event → Option (ℕ × ℕ × Bool)
+cells_step st (Start tag) = cells_open st tag
+cells_step st (End tag) = cells_close st tag
+cells_step st (Text _) = Some st
+cells_step st (Code _) = Some st
+cells_step st (Html _) = Some st
+cells_step st (InlineHtml _) = Some st
+cells_step st SoftBreak = Some st
+cells_step st HardBreak = Some st
+cells_step st Rule = Some st
+cells_step st (TaskListMarker _) = Some st
+cells_step st (FootnoteReference _) = Some st
+
+abbrev pub cells_run : Option (ℕ × ℕ × Bool) → List events-Event → Option (ℕ × ℕ × Bool)
+cells_run None _ = None
+cells_run (Some st) [] = Some st
+cells_run (Some st) (event ∷ rest) = cells_run (cells_step st event) rest
+
+abbrev pub cells_after : Option (ℕ × ℕ × Bool) → events-Event → Option (ℕ × ℕ × Bool)
+cells_after None _ = None
+cells_after (Some st) event = cells_step st event
+
+-- No table is in a table, and every row of a table, its head too, has as many cells as the table has columns.
+abbrev pub RowsFull : List events-Event → Type 0
+RowsFull events = (st : ℕ × ℕ × Bool) × (cells_run (Some (0, 0, false)) events ≡ Some st)
+
+-- A start that the emitter leaves out, so that the rows stay full: a table in a table, or a cell past the last
+-- column.
+abbrev pub refuses : ℕ → ℕ → Bool → events-Tag → Bool
+refuses width count inside tag =
+    inside && (eqb (table_part tag) 1 || (eqb (table_part tag) 3 && leb width count))
+
+-- Closing the tag on top of the pending ones keeps the rows full: it is no row, or no table is open, or the row has
+-- all its cells.
+abbrev pub ClosesFine : List events-TagEnd → ℕ → ℕ → Bool → Type 0
+ClosesFine [] _ _ _ = ⊤
+ClosesFine (top ∷ _) width count inside = (eqb (table_end top) 2 && inside && not (eqb count width)) ≡ false
+
+-- Whether the tag on top of the pending ones is a table.
+abbrev pub closes_table : List events-TagEnd → Bool
+closes_table [] = false
+closes_table (top ∷ _) = eqb (table_end top) 1
 
 -- The events and ranges side by side, and the events of such pairs.
 abbrev pub zip : List events-Event → List (ℕ × ℕ) → List (events-Event × (ℕ × ℕ))

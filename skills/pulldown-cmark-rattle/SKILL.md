@@ -1,16 +1,17 @@
 ---
 name: pulldown-cmark-rattle
-description: "Use pulldown-cmark-rattle, CommonMark for Rattle with proofs. Use when Rattle code (.rt files) parses Markdown, walks Markdown events or their ranges in the text, or writes HTML from Markdown; when porting Rust code that uses the `pulldown-cmark` crate; or when a proof has to say that events nest, that ranges fit the text or that HTML output is escaped."
+description: "Use pulldown-cmark-rattle, CommonMark for Rattle with proofs. Use when Rattle code (.rt files) parses Markdown, walks Markdown events or their ranges in the text, or writes HTML from Markdown; when porting Rust code that uses the `pulldown-cmark` crate; or when a proof has to say that events nest, that table rows are full, that ranges fit the text or that HTML output is escaped. Also for GitHub tables, strikethrough, task lists and footnotes."
 license: GPL-3.0-only
 ---
 
 # pulldown-cmark-rattle
 
-The Rust crate `pulldown-cmark` 0.13.6 with its feature `html` and no extensions: CommonMark parsed into events, each
-with its range in the text, and `push_html`. A partial port. Proved: nothing panics or overflows and every call ends;
-the events are balanced; every range is in the text at character boundaries; `push_html` writes its definition, and
-its escapes leave no `<` or `>` in text and no `"` in attributes; thematic breaks, ATX openings and code fences follow
-their definitions. Tested only: that the events are CommonMark's, against the crate.
+The Rust crate `pulldown-cmark` 0.13.6 with its feature `html` and the extensions for tables, strikethrough, task lists
+and footnotes: CommonMark parsed into events, each with its range in the text, and `push_html`. A partial port. Proved:
+nothing panics or overflows and every call ends; the events are balanced; every row of a table has as many cells as the
+table has columns; every range is in the text at character boundaries; `push_html` writes its definition, and its
+escapes leave no `<` or `>` in text and no `"` in attributes; thematic breaks, ATX openings and code fences follow their
+definitions. Tested only: that the events are CommonMark's and GFM's, against the crate.
 
 ## Set up
 
@@ -52,8 +53,13 @@ for (event, (start, end)) in Parser::new("* one\n").into_offset_iter() { /* … 
 - `push_html` takes a slice of events, where the crate takes an iterator, and appends to a `String`.
 - Events hold `String`s. `Tag::Link(kind, dest, title)` and `Tag::Image(…)` have the kind of link as a number;
   `Tag::CodeBlock(None)` is indented code, `Some(info)` fenced; `Tag::List(Some(n))` is ordered, from `n`.
-- There are no extensions and no `Options`: no tables, footnotes, strikethrough, task lists, smart punctuation,
-  heading attributes, metadata blocks or math.
+- `parse_ext(text, options)`, `Parser::new_ext` and `to_html_ext` take `Options`. Join them with `insert`, as
+  `let mut o = Options::empty(); o.insert(Options::ENABLE_TABLES);`, since there is no `|` on them. There are
+  `ENABLE_TABLES`, `ENABLE_STRIKETHROUGH`, `ENABLE_TASKLISTS` and `ENABLE_FOOTNOTES`, and no other extension: no smart
+  punctuation, heading attributes, metadata blocks or math.
+- `Tag::Table(aligns)` holds a `Vec<u8>`, 0 none, 1 left, 2 center, 3 right. `Event::TaskListMarker(checked)` and
+  `Event::FootnoteReference(name)` are the new leaves; `Tag::TableHead`, `TableRow`, `TableCell`, `Strikethrough` and
+  `FootnoteDefinition(name)` the new tags. A `match` on `Event` has to name all of them.
 
 ## Prove with it
 
@@ -63,6 +69,7 @@ line.
 | Word | Meaning |
 |:--|:--|
 | `Balanced events` | Each end closes the tag opened last and not yet closed, and every tag is closed |
+| `RowsFull events` | No table is in a table, and every head and row of a table has as many cells as it has columns |
 | `Fits text ranges` | Each range is in the text, starts no later than it ends, and both ends are character boundaries |
 | `html events`, `html_escaped events` | The bytes `push_html` and `push_html_escaped` write |
 | `escape (piece body) s`, `escape piece_href s` | Text or an attribute, and a link destination, escaped |
@@ -72,11 +79,12 @@ line.
 |:--|:--|
 | `Parser::new(text)` | Its model is the text and the events still to come; the events are `Balanced` |
 | `into_offset_iter()` | The same text and events, each with a range; the ranges `Fits` the text |
-| `parse(text)` | `Balanced result.events`, `Fits text.now result.ranges`, as many ranges as events |
+| `parse(text)`, `parse_ext(text, o)` | `Balanced result.events`, `RowsFull result.events`, `Fits text.now result.ranges`, as many ranges as events |
 | `push_html(out, events)` | `out.new ≡ out.old ++ html events.now` |
 | `to_html(text)` | `result.now ≡ html events` for some `events` with `Balanced events` |
 
-`Rattle.pulldown_cmark.crate.proofs.Escapes` has the lemmas on the escapes: `read_escape`, `text_has_no_lt`,
+`Rattle.pulldown_cmark.specs.Lemmas.Rows` has `rows_prefix`: every first part of a list with `RowsFull` passes the check
+too. `Rattle.pulldown_cmark.specs.Lemmas.Escapes` has the lemmas on the escapes: `read_escape`, `text_has_no_lt`,
 `attribute_has_no_quote`, `href_has_no_quote` and others. That the events are CommonMark's is tested against the
 crate, not proved.
 

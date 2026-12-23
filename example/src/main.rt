@@ -1,14 +1,15 @@
 // Copyright 2026 The pulldown-cmark-rattle Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Turns Markdown into HTML, and lists events with their ranges, with a contract on the function that gives the
+//! Turns Markdown into HTML, and lists events with their ranges, with contracts on the functions that give the
 //! events of a text.
 
 #![targets("x86_64-linux")]
 
-use pulldown_cmark::{Event, Parser};
+use pulldown_cmark::{Event, Options, Parser};
 
-ghost { from Rattle.pulldown_cmark.specs use Balanced };
+ghost { from Rattle.pulldown_cmark.specs use Balanced, RowsFull };
+ghost { from Rattle.pulldown_cmark.specs.Lemmas.Rows use rows_prefix };
 
 /// The events of a text: each end closes the tag opened last, and every tag is closed.
 #[total]
@@ -16,6 +17,22 @@ pub fn events(text: &str) -> Vec<Event>
     ensures { Balanced result }
 {
     let parsed = pulldown_cmark::parse(text);
+    parsed.events
+}
+
+/// The events of a text with tables and the other extensions: balanced, and each row of a table has as many cells
+/// as the table has columns.
+#[total]
+pub fn table_events(text: &str) -> Vec<Event>
+    ensures { Balanced result }
+    ensures rows { RowsFull result }
+{
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    let parsed = pulldown_cmark::parse_ext(text, options);
     parsed.events
 }
 
@@ -32,6 +49,8 @@ fn kind(event: &Event) -> &'static str {
         Event::SoftBreak => "soft break",
         Event::HardBreak => "hard break",
         Event::Rule => "rule",
+        Event::TaskListMarker(_) => "task list marker",
+        Event::FootnoteReference(_) => "footnote reference",
     }
 }
 
@@ -45,4 +64,8 @@ fn main() {
         println!("{}..{} {}", start, end, kind(&event));
     }
     print!("{}", pulldown_cmark::to_html("a < b & \"c\"\n"));
+    let table = "| a | b |\n|---|:-:|\n| ~~c~~ |\n\n- [x] done[^1]\n\n[^1]: A note.\n";
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, table_events(table).as_slice());
+    print!("{}", html);
 }

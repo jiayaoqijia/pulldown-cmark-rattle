@@ -5,19 +5,22 @@
 
 use crate::fold::fold;
 use crate::scan::unescape;
-use crate::util::{NONE, add, at, decode, is_ascii_punct, is_ascii_ws, is_space_tab};
+use crate::util::{NONE, add, at, id_at, decode, is_ascii_punct, is_ascii_ws, is_space_tab, push_slice};
 
-#[derive(Drop)]
+#[derive(Drop, Clone)]
 pub struct Def {
     pub key: Vec<u8>,
     pub dest: Vec<u8>,
     pub title: Vec<u8>,
 }
 
-/// The definitions in the order of their keys; the first definition of a key wins.
+/// The definitions in the order of their keys; the first definition of a key wins. While the blocks are read they
+/// are kept in the order they come, and `seal` sorts them once.
 #[derive(Drop)]
 pub struct Refs {
     pub defs: Vec<Def>,
+    /// The keys of the footnotes that are defined, in order.
+    pub foot: Vec<Vec<u8>>,
 }
 
 fn compare(a: &[u8], b: &[u8]) -> i32 {
@@ -41,9 +44,64 @@ fn compare(a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
+/// The positions of `keys` in the order of the keys, by merging runs of doubling width; equal keys keep their order.
+fn order(keys: &[Vec<u8>]) -> Vec<usize> {
+    let n = keys.len();
+    let mut a: Vec<usize> = Vec::new();
+    for i in 0..n {
+        a.push(i);
+    }
+    let mut width: usize = 1;
+    // the width doubles each time, and it is below 2^64
+    for _ in 0..65 {
+        if width >= n {
+            break;
+        }
+        let mut b: Vec<usize> = Vec::new();
+        let mut lo: usize = 0;
+        // each pair of runs takes at least one position
+        for _ in 0..n {
+            if lo >= n {
+                break;
+            }
+            let mid = min_of(add(lo, width), n);
+            let hi = min_of(add(mid, width), n);
+            let mut i = lo;
+            let mut j = mid;
+            for _ in lo..hi {
+                let x = id_at(a.as_slice(), i);
+                let y = id_at(a.as_slice(), j);
+                let left = if i < mid && j < hi {
+                    match (keys.get(x), keys.get(y)) {
+                        (Some(p), Some(q)) => compare(p.as_slice(), q.as_slice()) <= 0,
+                        _ => true,
+                    }
+                } else {
+                    i < mid
+                };
+                if left {
+                    b.push(x);
+                    i = add(i, 1);
+                } else {
+                    b.push(y);
+                    j = add(j, 1);
+                }
+            }
+            lo = hi;
+        }
+        a = b;
+        width = add(width, width);
+    }
+    a
+}
+
+fn min_of(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
 impl Refs {
     pub fn new() -> Refs {
-        Refs { defs: Vec::new() }
+        Refs { defs: Vec::new(), foot: Vec::new() }
     }
 
     /// Where `key` is, or where it would go, and whether it is there.
@@ -72,11 +130,81 @@ impl Refs {
         (lo, false)
     }
 
+    /// Notes a definition; `seal` puts it in order.
     pub fn add(&mut self, key: Vec<u8>, dest: Vec<u8>, title: Vec<u8>) {
-        let (place, found) = self.search(key.as_slice());
-        if !found && place <= self.defs.len() {
-            self.defs.insert(place, Def { key, dest, title });
+        self.defs.push(Def { key, dest, title });
+    }
+
+    /// Sorts the definitions and the footnotes' keys by key, once all are read, and keeps the first of each key.
+    pub fn seal(&mut self) {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for d in self.defs.as_slice() {
+            keys.push(d.key.clone());
         }
+        let ord = order(keys.as_slice());
+        let mut defs: Vec<Def> = Vec::new();
+        for &k in ord.as_slice() {
+            if let Some(d) = self.defs.get(k) {
+                let dup = match defs.last() {
+                    Some(l) => compare(l.key.as_slice(), d.key.as_slice()) == 0,
+                    None => false,
+                };
+                if !dup {
+                    defs.push(d.clone());
+                }
+            }
+        }
+        self.defs = defs;
+        let ord = order(self.foot.as_slice());
+        let mut foot: Vec<Vec<u8>> = Vec::new();
+        for &k in ord.as_slice() {
+            if let Some(f) = self.foot.get(k) {
+                let dup = match foot.last() {
+                    Some(l) => compare(l.as_slice(), f.as_slice()) == 0,
+                    None => false,
+                };
+                if !dup {
+                    foot.push(f.clone());
+                }
+            }
+        }
+        self.foot = foot;
+    }
+
+    /// Where a footnote's key is, or where it would go, and whether it is there.
+    fn foot_search(&self, key: &[u8]) -> (usize, bool) {
+        let mut lo: usize = 0;
+        let mut hi: usize = self.foot.len();
+        // each step halves `hi - lo`, which is below 2^64
+        for _ in 0..65 {
+            if lo >= hi {
+                break;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let c = match self.foot.get(mid) {
+                Some(k) => compare(k.as_slice(), key),
+                None => 1,
+            };
+            if c == 0 {
+                return (mid, true);
+            }
+            if c < 0 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo, false)
+    }
+
+    /// Notes that a footnote with `key` is defined; `seal` puts it in order.
+    pub fn add_foot(&mut self, key: Vec<u8>) {
+        self.foot.push(key);
+    }
+
+    /// Whether a footnote with `key` is defined.
+    pub fn has_foot(&self, key: &[u8]) -> bool {
+        self.foot_search(key).1
     }
 
     /// The definition with `key`, or `NONE`.
@@ -91,6 +219,8 @@ pub struct Label {
     /// Where the label ends, after its `]`; 0 if there is none.
     pub end: usize,
     pub key: Vec<u8>,
+    /// Whether the label was decided before the end of the text, so that more text after it would not change it.
+    pub cut: bool,
 }
 
 /// A link label whose text starts at `i` (after `[`): its key, with runs of white space as one space, trimmed,
@@ -101,19 +231,23 @@ pub fn label(c: &[u8], i: usize) -> Label {
     let mut points: usize = 0;
     let mut next = i;
     let mut end = NONE;
+    let mut cut = false;
     for k in i..c.len() {
         if k < next {
             continue;
         }
         if points >= 1000 {
+            cut = true;
             break;
         }
         let b = at(c, k);
         if b == b'[' {
+            cut = true;
             break;
         }
         if b == b']' {
             end = k;
+            cut = true;
             break;
         }
         if b == b'\\' && k + 1 < c.len() && is_ascii_punct(at(c, k + 1)) {
@@ -150,6 +284,7 @@ pub fn label(c: &[u8], i: usize) -> Label {
                 j = skip;
             }
             if breaks > 1 {
+                cut = true;
                 break;
             }
             norm.push(b' ');
@@ -164,7 +299,7 @@ pub fn label(c: &[u8], i: usize) -> Label {
         }
     }
     if end == NONE || only_ws {
-        return Label { end: 0, key: Vec::new() };
+        return Label { end: 0, key: Vec::new(), cut };
     }
     // trim
     let mut a: usize = 0;
@@ -192,7 +327,7 @@ pub fn label(c: &[u8], i: usize) -> Label {
         fold(&mut key, cp);
         skip = add(j, n);
     }
-    Label { end: end + 1, key }
+    Label { end: end + 1, key, cut }
 }
 
 /// Spaces and tabs, then at most one line end and the spaces after it: where they end, and how many line ends.
@@ -382,6 +517,33 @@ fn no_def() -> RefDef {
     RefDef { end: 0, key: Vec::new(), dest: Vec::new(), title: Vec::new() }
 }
 
+/// Whether no link reference definition can start at `pos` of a paragraph's text, however many lines come after it:
+/// after spaces and tabs there is text that is not `[` and can't go on a title of the definition before, or a label
+/// that fails before the end of the text.
+pub fn never_def(c: &[u8], pos: usize) -> bool {
+    let mut q = pos;
+    for j in pos..c.len() {
+        let b = at(c, j);
+        if b != b' ' && b != b'\t' {
+            break;
+        }
+        q = j + 1;
+    }
+    if q >= c.len() {
+        return false;
+    }
+    let b = at(c, q);
+    // a title of the definition before may start here and end on a later line
+    if b == b'"' || b == b'\'' || b == b'(' {
+        return false;
+    }
+    if b != b'[' {
+        return true;
+    }
+    let l = label(c, q + 1);
+    l.end == 0 && l.cut
+}
+
 /// A link reference definition at `pos` of a paragraph's text.
 pub fn scan_refdef(c: &[u8], pos: usize) -> RefDef {
     if pos >= c.len() || at(c, pos) != b'[' {
@@ -426,4 +588,96 @@ pub fn scan_refdef(c: &[u8], pos: usize) -> RefDef {
         return RefDef { end: backup_end, key: l.key, dest, title: Vec::new() };
     }
     no_def()
+}
+
+/// A footnote's label whose text starts at `i` (after `[^`), on one line: where it ends, after its `]` (0 if there is
+/// none), its key, and its name, with runs of white space as one space, trimmed.
+pub fn foot_label(c: &[u8], i: usize) -> (usize, Vec<u8>, Vec<u8>) {
+    let mut norm: Vec<u8> = Vec::new();
+    let mut only_ws = true;
+    let mut points: usize = 0;
+    let mut next = i;
+    let mut end = NONE;
+    for k in i..c.len() {
+        if k < next {
+            continue;
+        }
+        if points >= 1000 {
+            break;
+        }
+        let b = at(c, k);
+        if b == b'[' || b == b'\n' || b == b'\r' {
+            break;
+        }
+        if b == b']' {
+            end = k;
+            break;
+        }
+        if b == b'\\' && k + 1 < c.len() && is_ascii_punct(at(c, k + 1)) {
+            norm.push(b);
+            norm.push(at(c, k + 1));
+            next = k + 2;
+            points = add(points, 2);
+            only_ws = false;
+        } else if is_ascii_ws(b) {
+            let mut weight: usize = 0;
+            let mut j = k;
+            let mut line_end = false;
+            for x in k..c.len() {
+                let d = at(c, x);
+                if !is_ascii_ws(d) {
+                    break;
+                }
+                if d == b'\n' || d == b'\r' {
+                    line_end = true;
+                    break;
+                }
+                weight = add(weight, if d == b' ' { 1 } else { 2 });
+                j = x + 1;
+            }
+            if line_end {
+                break;
+            }
+            norm.push(b' ');
+            points = add(points, if weight > 1 { j.saturating_sub(k) } else { 1 });
+            next = j;
+        } else {
+            norm.push(b);
+            only_ws = false;
+            if b >= 0x80 {
+                points = add(points, 1);
+            }
+        }
+    }
+    if end == NONE || only_ws {
+        return (0, Vec::new(), Vec::new());
+    }
+    let mut a: usize = 0;
+    for x in 0..norm.len() {
+        if at(norm.as_slice(), x) != b' ' {
+            break;
+        }
+        a = x + 1;
+    }
+    let mut z = norm.len();
+    for _ in 0..norm.len() {
+        if z > a && at(norm.as_slice(), z - 1) == b' ' {
+            z -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut key = Vec::new();
+    let mut skip = a;
+    for j in a..z {
+        if j < skip {
+            continue;
+        }
+        let (cp, n) = decode(norm.as_slice(), j);
+        fold(&mut key, cp);
+        skip = add(j, n);
+    }
+    let mut name = Vec::new();
+    push_slice(&mut name, norm.as_slice(), a, z);
+    (end + 1, key, name)
 }

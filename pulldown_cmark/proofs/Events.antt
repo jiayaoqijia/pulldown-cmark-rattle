@@ -10,7 +10,8 @@ from RattleGenerated.Prelude use
 from Rattle.core.specs.Text.Str use IsRange
 from Rattle.pulldown_cmark.specs use Fits, FitsOpen, FitsPairs, IsLeaf, after, code, ends, firsts, run, step, zip
 from Rattle.pulldown_cmark.types use
-    Code, End, HardBreak, Html, InlineHtml, Rule, SoftBreak, Start, Text, events-Event, events-TagEnd
+    Code, End, FootnoteReference, HardBreak, Html, InlineHtml, Rule, SoftBreak, Start, TaskListMarker, Text,
+    events-Event, events-TagEnd
 from native.List use get_elem?, take
 from native.Bool use eqb-eq-true_iff
 from std.Path use ap, refl, subst, sym, ◌∙◌
@@ -75,6 +76,8 @@ step_leaf _ (InlineHtml _) _ = refl
 step_leaf _ SoftBreak _ = refl
 step_leaf _ HardBreak _ = refl
 step_leaf _ Rule _ = refl
+step_leaf _ (TaskListMarker _) _ = refl
+step_leaf _ (FootnoteReference _) _ = refl
 
 pub some_below : {A : Type 0} (xs : List A) (n : ℕ) (v : A) → get_elem? xs n ≡ Some v → n < length xs
 some_below [] _ _ h = absurd (cc only (h))

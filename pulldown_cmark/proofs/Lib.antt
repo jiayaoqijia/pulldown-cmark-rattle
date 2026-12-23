@@ -1,8 +1,10 @@
 -- Copyright 2026 The pulldown-cmark-rattle Authors
 -- SPDX-License-Identifier: GPL-3.0-only
 
-pub mod Escapes
 pub mod Events
+pub mod Names
+pub mod Numbering
+pub mod Rows
 pub mod Rules
 pub mod Writer
 pub mod Writing
@@ -16,7 +18,8 @@ from native.List use lengths
 from Rattle.pulldown_cmark.crate.proofs.Events use
     code_same, ends_pop, ends_snoc, fits_open_at, fits_open_snoc, fits_open_take, fits_snoc, pop_none, run_snoc,
     some_below, step_leaf
-from Rattle.pulldown_cmark.specs use ends
+from Rattle.pulldown_cmark.specs use ends, table_end
+from RattleGenerated.Prelude use eqb, false, not, ◌&&◌, length
 from native.List use get_elem?, length, take
 from Prim.Native.Nat use suc, ℕ, ◌-◌
 from RattleGenerated.Prelude use Some, inl, inr, ◌∷◌, ◌++◌, []
@@ -28,17 +31,25 @@ from Rattle.pulldown_cmark.crate.needs use scan-atx_start-overflow_add-result-go
 from Rattle.pulldown_cmark.crate.needs use
     impl-Parser-a-into_offset_iter-returns-clause-events-goal, impl-Parser-a-into_offset_iter-returns-clause-fit-goal
 from Rattle.pulldown_cmark.crate.needs use
-    events-impl-Emitter-a-close-invariant_of-self-goal, events-impl-Emitter-a-leaf-invariant_of-self-goal,
-    events-impl-Emitter-a-open-invariant_of-self-goal
+    events-impl-Emitter-a-close_plain-invariant_of-self-goal, events-impl-Emitter-a-leaf-invariant_of-self-goal,
+    events-impl-Emitter-a-push_open-invariant_of-self-goal, events-impl-Emitter-a-close_plain-returns-clause-cells-goal,
+    events-impl-Emitter-a-close-close_plain-requires-goal
+from Rattle.pulldown_cmark.crate.proofs.Rows use
+    cells_close_fine, cells_run_snoc, closes_fine_empty, closes_fine_full, closes_fine_out, closes_fine_top,
+    ends_nil, step_cells
 
 pub ruleset default_tactic = (with_elements, append-nil, append_assoc, run_snoc, ends_snoc, code_same)
 
-pub events-impl-Emitter-a-open-invariant_of-self {𝓁} : events-impl-Emitter-a-open-invariant_of-self-goal {𝓁}
-events-impl-Emitter-a-open-invariant_of-self known =
+pub events-impl-Emitter-a-push_open-invariant_of-self {𝓁} : events-impl-Emitter-a-push_open-invariant_of-self-goal {𝓁}
+events-impl-Emitter-a-push_open-invariant_of-self known =
     let inv = known.ranges.self-invariant in
     let kept = known.fit-r.ensures.kept in
     let same = known.fit-r.ensures.same in
+    let cells = known.fit-r.ensures.cells in
     record {
+      rows = rw (known.push-2.ensures.value, kept.0, cells_run_snoc, inv.rows, ← cells.0, ← cells.1, ← cells.2)
+          known.cells_of-width.ensures.value;
+      bounded = known.cells_of-width.ensures.bounded;
       nested = simp (known.push-2.ensures.value, kept.0, run_snoc, inv.nested, known.push.ensures.value, kept.2,
           ends_snoc, known.end_of.ensures.value) refl;
       fit = (rw (known.push-3.ensures.value, kept.1, same) (fits_snoc _ _ _ inv.fit.0 known.fit-r.ensures.value),
@@ -46,8 +57,9 @@ events-impl-Emitter-a-open-invariant_of-self known =
       paired = grind (known.push-2.ensures.value, known.push-3.ensures.value, kept.0, kept.1, inv.paired, lengths);
     }
 
-pub events-impl-Emitter-a-close-invariant_of-self {𝓁} : events-impl-Emitter-a-close-invariant_of-self-goal {𝓁}
-events-impl-Emitter-a-close-invariant_of-self known =
+pub events-impl-Emitter-a-close_plain-invariant_of-self {𝓁}
+    : events-impl-Emitter-a-close_plain-invariant_of-self-goal {𝓁}
+events-impl-Emitter-a-close_plain-invariant_of-self known =
     let inv = known.ranges.self-invariant in
     let old = known.args.self.old in
     let n : ℕ = length old.stack - 1 in
@@ -57,7 +69,16 @@ events-impl-Emitter-a-close-invariant_of-self known =
           let got : get_elem? old.stack n ≡ Some top = sym known.pop.ensures.last ∙ way.in-Some.is in
           let len : length old.stack ≡ suc n = omega only (some_below old.stack n top got) in
           let ends_old : ends old.stack ≡ top.0 ∷ ends (take n old.stack) = ends_pop old.stack n top len got in
+          let fine = rw ends_old at known.requires in
+          let closed = cells_close_fine top.0 (ends (take n old.stack)) old.width old.count old.inside fine in
+          let inside : known.match-pop.self-inside ≡ (old.inside && not (eqb (table_end top.0) 1)) =
+              rw way.self-inside-is (elim way.if-is_table_end.branch [
+                | inl w2 ↦ grind (w2.self-inside-is, w2.if-is_table_end.is, way.is_table_end.ensures.value)
+                | inr w2 ↦ grind (w2.self-inside-is, w2.if-is_table_end.is, way.is_table_end.ensures.value)
+              ]) in
           record {
+            rows = rw (way.self-events-is, way.push.ensures.value, cells_run_snoc, inv.rows, inside) closed;
+            bounded = λ h. inv.bounded (grind (h, inside));
             nested = simp (way.self-events-is, way.push.ensures.value, run_snoc, inv.nested, ends_old, code_same,
                 known.pop.ensures.rest) refl;
             fit = (rw (way.self-ranges-is, way.push-in-Some.ensures.value)
@@ -70,10 +91,61 @@ events-impl-Emitter-a-close-invariant_of-self known =
           let same : known.borrow-pop.new ≡ old.stack =
               known.pop.ensures.rest ∙ pop_none old.stack (known.pop.ensures.some way.in-None.is) in
           record {
+            rows = rw (way.self-events-is, way.self-inside-is) inv.rows;
+            bounded = rw way.self-inside-is inv.bounded;
             nested = rw (way.self-events-is, same) inv.nested;
             fit = (rw way.self-ranges-is inv.fit.0, rw same inv.fit.1);
             paired = rw (way.self-events-is, way.self-ranges-is) inv.paired;
           }
+    ]
+
+pub events-impl-Emitter-a-close_plain-returns-clause-cells {𝓁}
+    : events-impl-Emitter-a-close_plain-returns-clause-cells-goal {𝓁}
+events-impl-Emitter-a-close_plain-returns-clause-cells known =
+    let old = known.args.self.old in
+    let n : ℕ = length old.stack - 1 in
+    rw known.end-self (refl, refl, elim known.match-pop.branch [
+      | inl way ↦
+          let top = way.in-Some.field-0 in
+          let got : get_elem? old.stack n ≡ Some top = sym known.pop.ensures.last ∙ way.in-Some.is in
+          let len : length old.stack ≡ suc n = omega only (some_below old.stack n top got) in
+          let ends_old : ends old.stack ≡ top.0 ∷ ends (take n old.stack) = ends_pop old.stack n top len got in
+          rw (ends_old, way.self-inside-is) (elim way.if-is_table_end.branch [
+            | inl w2 ↦ grind (w2.self-inside-is, w2.if-is_table_end.is, way.is_table_end.ensures.value)
+            | inr w2 ↦ grind (w2.self-inside-is, w2.if-is_table_end.is, way.is_table_end.ensures.value)
+          ])
+      | inr way ↦
+          let empty : length old.stack ≡ 0 = known.pop.ensures.some way.in-None.is in
+          rw (way.self-inside-is, ends_nil old.stack empty) (grind)
+    ])
+
+pub events-impl-Emitter-a-close-close_plain-requires {𝓁} : events-impl-Emitter-a-close-close_plain-requires-goal {𝓁}
+events-impl-Emitter-a-close-close_plain-requires known =
+    let old = known.args.self.old in
+    elim known.after-if-row.branch [
+      | inl way ↦
+          let inv = way.loop-k.invariant in
+          rw way.self-is (closes_fine_full _ _ _ _
+              (omega only (inv.4, inv.5, inv.6, inv.2, way.loop-k-test.is)))
+      | inr way ↦
+          rw way.self-is (elim way.not-then-row.branch [
+            | inl w2 ↦
+                elim known.match-last.branch [
+                  | inl w3 ↦
+                      let top = w3.in-Some.field-0.now in
+                      let gets = rw w3.in-Some.is at known.last.ensures.value in
+                      let slice : known.deref.result.now ≡ old.stack = known.deref.ensures.value in
+                      let row : w3.is_row_end.result ≡ false = sym w3.value-field-0-is ∙ w2.if-row.is in
+                      closes_fine_top old.stack top _ _ _ (rw (← slice) gets.1)
+                          (sym w3.is_row_end.ensures.value ∙ row)
+                  | inr w3 ↦
+                      let gets = rw w3.in-None.is at known.last.ensures.value in
+                      let slice : known.deref.result.now ≡ old.stack = known.deref.ensures.value in
+                      let gl : length known.deref.result.now ≡ 0 = omega only (gets) in
+                      closes_fine_empty old.stack _ _ _ (rw (← slice) gl)
+                ]
+            | inr w2 ↦ rw w2.if-inside.is (closes_fine_out _ _ _)
+          ])
     ]
 
 pub events-impl-Emitter-a-leaf-invariant_of-self {𝓁} : events-impl-Emitter-a-leaf-invariant_of-self-goal {𝓁}
@@ -81,7 +153,11 @@ events-impl-Emitter-a-leaf-invariant_of-self known =
     let inv = known.ranges.self-invariant in
     let kept = known.fit-r.ensures.kept in
     let same = known.fit-r.ensures.same in
+    let cells = known.fit-r.ensures.cells in
     record {
+      rows = rw (known.push.ensures.value, kept.0, cells_run_snoc, inv.rows, step_cells _ _ known.requires,
+          cells.0, cells.1, cells.2) refl;
+      bounded = rw (cells.0, cells.1, cells.2) inv.bounded;
       nested = simp (known.push.ensures.value, kept.0, run_snoc, inv.nested, kept.2, step_leaf _ _ known.requires) refl;
       fit = (rw (known.push-2.ensures.value, kept.1, same) (fits_snoc _ _ _ inv.fit.0 known.fit-r.ensures.value),
           rw (kept.2, same) inv.fit.1);

@@ -2,7 +2,8 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 
 -- The HTML that the writer gives for a list of events: each event in turn, with what the writer remembers (whether
--- the output ends a line, how deep it is in the text of an image, and that image's title).
+-- the output ends a line, how deep it is in the text of an image, that image's title, where it is in a table, and
+-- the numbers of footnotes).
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -11,8 +12,9 @@ from RattleGenerated.Prelude use
 from Rattle.core.specs.Numbers.Decimal use of_natural
 from native.List use get_or
 from Rattle.pulldown_cmark.types use
-    BlockQuote, Code, CodeBlock, Emphasis, End, HardBreak, Heading, Html, HtmlBlock, Image, InlineHtml, Item, Link,
-    Paragraph, Rule, SoftBreak, Start, Strong, Text, events-Event, events-Tag, events-TagEnd
+    BlockQuote, Code, CodeBlock, Emphasis, End, FootnoteDefinition, FootnoteReference, HardBreak, Heading, Html,
+    HtmlBlock, Image, InlineHtml, Item, Link, Paragraph, Rule, SoftBreak, Start, Strikethrough, Strong, Table,
+    TableCell, TableHead, TableRow, TaskListMarker, Text, events-Event, events-Tag, events-TagEnd
 from Rattle.pulldown_cmark.types use List as Listing
 
 -- ---- Escaping
@@ -101,40 +103,114 @@ code_open (Some info) = cond (eqb (length (before_space info)) 0) pre_code
     ([ 60, 112, 114, 101, 62, 60, 99, 111, 100, 101, 32, 99, 108, 97, 115, 115, 61, 34, 108, 97, 110, 103, 117, 97,
        103, 101, 45 ] ++ escape (piece false) (before_space info) ++ [ 34, 62 ])
 
--- What a start writes, and whether the output then ends a line.
-abbrev pub start_tag : Bool → events-Tag → List ℕ × Bool
-start_tag nl Paragraph = (line nl ++ [ 60, 112, 62 ], false)
-start_tag nl (Heading l) = (line nl ++ [ 60, 104 ] ++ level l ++ [ 62 ], false)
-start_tag nl BlockQuote = (line nl ++ [ 60, 98, 108, 111, 99, 107, 113, 117, 111, 116, 101, 62, 10 ], true)
-start_tag nl (CodeBlock info) = (line nl ++ code_open info, false)
-start_tag nl HtmlBlock = ([], nl)
-start_tag nl (Listing None) = (line nl ++ [ 60, 117, 108, 62, 10 ], true)
-start_tag nl (Listing (Some n)) = (line nl ++ cond (eqb n 1) [ 60, 111, 108, 62, 10 ]
-    ([ 60, 111, 108, 32, 115, 116, 97, 114, 116, 61, 34 ] ++ of_natural n ++ [ 34, 62, 10 ]), true)
-start_tag nl Item = (line nl ++ [ 60, 108, 105, 62 ], false)
-start_tag _ Emphasis = ([ 60, 101, 109, 62 ], false)
-start_tag _ Strong = ([ 60, 115, 116, 114, 111, 110, 103, 62 ], false)
-start_tag _ (Link kind dest title) = (cond (eqb kind email)
+-- ---- Footnote numbers
+
+-- Whether two texts are the same, byte by byte.
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (a ∷ x) (b ∷ y) = eqb a b && same x y
+
+-- Where a name is among the names that have numbers, or how many there are.
+abbrev pub position : List (List ℕ) → List ℕ → ℕ
+position [] _ = 0
+position (n ∷ rest) name = cond (same n name) 0 (suc (position rest name))
+
+-- A footnote's number: the one its name has, or the next.
+abbrev pub number : List (List ℕ) → List ℕ → ℕ
+number names name = position names name + 1
+
+-- The names after a name gets its number.
+abbrev pub named : List (List ℕ) → List ℕ → List (List ℕ)
+named names name = cond (ltb (position names name) (length names)) names (names ++ [ name ])
+
+-- ---- Tables
+
+-- What a cell's start writes after `<th` or `<td`, by the alignment of its column.
+abbrev pub align_attr : ℕ → List ℕ
+align_attr a = cond (eqb a 1)
+    [ 32, 115, 116, 121, 108, 101, 61, 34, 116, 101, 120, 116, 45, 97, 108, 105, 103, 110, 58, 32, 108, 101, 102, 116,
+      34, 62 ]
+    (cond (eqb a 2)
+    [ 32, 115, 116, 121, 108, 101, 61, 34, 116, 101, 120, 116, 45, 97, 108, 105, 103, 110, 58, 32, 99, 101, 110, 116,
+      101, 114, 34, 62 ]
+    (cond (eqb a 3)
+    [ 32, 115, 116, 121, 108, 101, 61, 34, 116, 101, 120, 116, 45, 97, 108, 105, 103, 110, 58, 32, 114, 105, 103, 104,
+      116, 34, 62 ]
+    [ 62 ]))
+
+abbrev pub cell_open : Bool → List ℕ → ℕ → List ℕ
+cell_open head aligns cell = cond head [ 60, 116, 104 ] [ 60, 116, 100 ] ++ align_attr (get_or aligns cell 0)
+
+-- The most a `usize` holds: deeper starts in an image's text are not counted.
+abbrev pub most : ℕ
+most = 18446744073709551615
+
+abbrev pub bump : ℕ → ℕ
+bump n = cond (ltb n most) (n + 1) n
+
+-- ---- What the tags write
+
+-- How a footnote's definition starts.
+abbrev pub definition_open : Bool → List (List ℕ) → List ℕ → List ℕ
+definition_open nl names name = line nl
+    ++ [ 60, 100, 105, 118, 32, 99, 108, 97, 115, 115, 61, 34, 102, 111, 111, 116, 110, 111, 116, 101, 45, 100, 101,
+         102, 105, 110, 105, 116, 105, 111, 110, 34, 32, 105, 100, 61, 34 ]
+    ++ escape (piece false) name
+    ++ [ 34, 62, 60, 115, 117, 112, 32, 99, 108, 97, 115, 115, 61, 34, 102, 111, 111, 116, 110, 111, 116, 101, 45, 100,
+         101, 102, 105, 110, 105, 116, 105, 111, 110, 45, 108, 97, 98, 101, 108, 34, 62 ]
+    ++ of_natural (number names name) ++ [ 60, 47, 115, 117, 112, 62 ]
+
+-- What a start writes, and the writer's state after it.
+abbrev pub start_tag : Bool → Bool → List ℕ → ℕ → List (List ℕ) → events-Tag
+    → List ℕ × Bool × Bool × List ℕ × ℕ × List (List ℕ)
+start_tag nl h a c n Paragraph = (line nl ++ [ 60, 112, 62 ], false, h, a, c, n)
+start_tag nl h a c n (Heading l) = (line nl ++ [ 60, 104 ] ++ level l ++ [ 62 ], false, h, a, c, n)
+start_tag nl h a c n BlockQuote =
+    (line nl ++ [ 60, 98, 108, 111, 99, 107, 113, 117, 111, 116, 101, 62, 10 ], true, h, a, c, n)
+start_tag nl h a c n (CodeBlock info) = (line nl ++ code_open info, false, h, a, c, n)
+start_tag nl h a c n HtmlBlock = ([], nl, h, a, c, n)
+start_tag nl h a c n (Listing None) = (line nl ++ [ 60, 117, 108, 62, 10 ], true, h, a, c, n)
+start_tag nl h a c n (Listing (Some k)) = (line nl ++ cond (eqb k 1) [ 60, 111, 108, 62, 10 ]
+    ([ 60, 111, 108, 32, 115, 116, 97, 114, 116, 61, 34 ] ++ of_natural k ++ [ 34, 62, 10 ]), true, h, a, c, n)
+start_tag nl h a c n Item = (line nl ++ [ 60, 108, 105, 62 ], false, h, a, c, n)
+start_tag _ h a c n Emphasis = ([ 60, 101, 109, 62 ], false, h, a, c, n)
+start_tag _ h a c n Strong = ([ 60, 115, 116, 114, 111, 110, 103, 62 ], false, h, a, c, n)
+start_tag _ h a c n (Link kind dest title) = (cond (eqb kind email)
       [ 60, 97, 32, 104, 114, 101, 102, 61, 34, 109, 97, 105, 108, 116, 111, 58 ]
       [ 60, 97, 32, 104, 114, 101, 102, 61, 34 ]
-    ++ escape piece_href dest ++ title_part title ++ [ 34, 62 ], false)
-start_tag _ (Image _ dest _) = ([ 60, 105, 109, 103, 32, 115, 114, 99, 61, 34 ] ++ escape piece_href dest
-    ++ [ 34, 32, 97, 108, 116, 61, 34 ], false)
+    ++ escape piece_href dest ++ title_part title ++ [ 34, 62 ], false, h, a, c, n)
+start_tag _ h a c n (Image _ dest _) = ([ 60, 105, 109, 103, 32, 115, 114, 99, 61, 34 ] ++ escape piece_href dest
+    ++ [ 34, 32, 97, 108, 116, 61, 34 ], false, h, a, c, n)
+start_tag _ h _ c n (Table aligns) = ([ 60, 116, 97, 98, 108, 101, 62 ], false, h, aligns, c, n)
+start_tag _ _ a _ n TableHead = ([ 60, 116, 104, 101, 97, 100, 62, 60, 116, 114, 62 ], false, true, a, 0, n)
+start_tag _ h a _ n TableRow = ([ 60, 116, 114, 62 ], false, h, a, 0, n)
+start_tag _ h a c n TableCell = (cell_open h a c, false, h, a, c, n)
+start_tag _ h a c n Strikethrough = ([ 60, 100, 101, 108, 62 ], false, h, a, c, n)
+start_tag nl h a c n (FootnoteDefinition name) = (definition_open nl n name, false, h, a, c, named n name)
 
--- What an end writes, and whether the output then ends a line.
-abbrev pub end_tag : Bool → events-TagEnd → List ℕ × Bool
-end_tag _ Paragraph = ([ 60, 47, 112, 62, 10 ], true)
-end_tag _ (Heading l) = ([ 60, 47, 104 ] ++ level l ++ [ 62, 10 ], true)
-end_tag _ BlockQuote = ([ 60, 47, 98, 108, 111, 99, 107, 113, 117, 111, 116, 101, 62, 10 ], true)
-end_tag _ CodeBlock = ([ 60, 47, 99, 111, 100, 101, 62, 60, 47, 112, 114, 101, 62, 10 ], true)
-end_tag nl HtmlBlock = ([], nl)
-end_tag _ (Listing true) = ([ 60, 47, 111, 108, 62, 10 ], true)
-end_tag _ (Listing false) = ([ 60, 47, 117, 108, 62, 10 ], true)
-end_tag _ Item = ([ 60, 47, 108, 105, 62, 10 ], true)
-end_tag _ Emphasis = ([ 60, 47, 101, 109, 62 ], false)
-end_tag _ Strong = ([ 60, 47, 115, 116, 114, 111, 110, 103, 62 ], false)
-end_tag _ Link = ([ 60, 47, 97, 62 ], false)
-end_tag nl Image = ([], nl)
+-- What an end writes, and the writer's state after it.
+abbrev pub end_tag : Bool → Bool → ℕ → events-TagEnd → List ℕ × Bool × Bool × ℕ
+end_tag _ h c Paragraph = ([ 60, 47, 112, 62, 10 ], true, h, c)
+end_tag _ h c (Heading l) = ([ 60, 47, 104 ] ++ level l ++ [ 62, 10 ], true, h, c)
+end_tag _ h c BlockQuote = ([ 60, 47, 98, 108, 111, 99, 107, 113, 117, 111, 116, 101, 62, 10 ], true, h, c)
+end_tag _ h c CodeBlock = ([ 60, 47, 99, 111, 100, 101, 62, 60, 47, 112, 114, 101, 62, 10 ], true, h, c)
+end_tag nl h c HtmlBlock = ([], nl, h, c)
+end_tag _ h c (Listing true) = ([ 60, 47, 111, 108, 62, 10 ], true, h, c)
+end_tag _ h c (Listing false) = ([ 60, 47, 117, 108, 62, 10 ], true, h, c)
+end_tag _ h c Item = ([ 60, 47, 108, 105, 62, 10 ], true, h, c)
+end_tag _ h c Emphasis = ([ 60, 47, 101, 109, 62 ], false, h, c)
+end_tag _ h c Strong = ([ 60, 47, 115, 116, 114, 111, 110, 103, 62 ], false, h, c)
+end_tag _ h c Link = ([ 60, 47, 97, 62 ], false, h, c)
+end_tag nl h c Image = ([], nl, h, c)
+end_tag _ h c Table = ([ 60, 47, 116, 98, 111, 100, 121, 62, 60, 47, 116, 97, 98, 108, 101, 62, 10 ], true, h, c)
+end_tag _ _ c TableHead =
+    ([ 60, 47, 116, 114, 62, 60, 47, 116, 104, 101, 97, 100, 62, 60, 116, 98, 111, 100, 121, 62, 10 ], true, false, c)
+end_tag _ h c TableRow = ([ 60, 47, 116, 114, 62, 10 ], true, h, c)
+end_tag _ h c TableCell = (cond h [ 60, 47, 116, 104, 62 ] [ 60, 47, 116, 100, 62 ], false, h, bump c)
+end_tag _ h c Strikethrough = ([ 60, 47, 100, 101, 108, 62 ], false, h, c)
+end_tag _ h c FootnoteDefinition = ([ 60, 47, 100, 105, 118, 62, 10 ], true, h, c)
 
 -- ---- The writer
 
@@ -151,6 +227,12 @@ opens Item = 0
 opens Emphasis = 0
 opens Strong = 0
 opens (Link _ _ _) = 0
+opens (Table _) = 0
+opens TableHead = 0
+opens TableRow = 0
+opens TableCell = 0
+opens Strikethrough = 0
+opens (FootnoteDefinition _) = 0
 
 abbrev pub title_of : List ℕ → events-Tag → List ℕ
 title_of _ (Image _ _ title) = title
@@ -164,57 +246,87 @@ title_of title Item = title
 title_of title Emphasis = title
 title_of title Strong = title
 title_of title (Link _ _ _) = title
+title_of title (Table _) = title
+title_of title TableHead = title
+title_of title TableRow = title
+title_of title TableCell = title
+title_of title Strikethrough = title
+title_of title (FootnoteDefinition _) = title
 
--- The most a `usize` holds: deeper starts in an image's text are not counted.
-abbrev pub most : ℕ
-most = 18446744073709551615
+abbrev pub checkbox : Bool → List ℕ
+checkbox checked = cond checked
+    [ 60, 105, 110, 112, 117, 116, 32, 100, 105, 115, 97, 98, 108, 101, 100, 61, 34, 34, 32, 116, 121, 112, 101, 61,
+      34, 99, 104, 101, 99, 107, 98, 111, 120, 34, 32, 99, 104, 101, 99, 107, 101, 100, 61, 34, 34, 47, 62, 10 ]
+    [ 60, 105, 110, 112, 117, 116, 32, 100, 105, 115, 97, 98, 108, 101, 100, 61, 34, 34, 32, 116, 121, 112, 101, 61,
+      34, 99, 104, 101, 99, 107, 98, 111, 120, 34, 47, 62, 10 ]
 
--- One event outside an image's text: what it writes, whether the output then ends a line, how deep in an image's
--- text the writer is, and the title of that image. With `raw` false, HTML in the text is escaped too.
-abbrev pub outside : Bool → Bool → List ℕ → events-Event → List ℕ × Bool × ℕ × List ℕ
-outside _ nl title (Start tag) = ((start_tag nl tag).0, (start_tag nl tag).1, opens tag, title_of title tag)
-outside _ nl title (End tag) = ((end_tag nl tag).0, (end_tag nl tag).1, 0, title)
-outside _ nl title (Text t) = (escape (piece true) t, ends_line t, 0, title)
-outside _ nl title (Code t) =
-    ([ 60, 99, 111, 100, 101, 62 ] ++ escape (piece true) t ++ [ 60, 47, 99, 111, 100, 101, 62 ], false, 0, title)
-outside raw nl title (Html t) = cond raw (t, after_write nl t, 0, title) (escape (piece true) t, ends_line t, 0, title)
-outside raw nl title (InlineHtml t) =
-    cond raw (t, after_write nl t, 0, title) (escape (piece true) t, ends_line t, 0, title)
-outside _ nl title SoftBreak = (newline, true, 0, title)
-outside _ nl title HardBreak = ([ 60, 98, 114, 32, 47, 62, 10 ], true, 0, title)
-outside _ nl title Rule = (line nl ++ [ 60, 104, 114, 32, 47, 62, 10 ], true, 0, title)
+abbrev pub reference : List (List ℕ) → List ℕ → List ℕ
+reference names name =
+    [ 60, 115, 117, 112, 32, 99, 108, 97, 115, 115, 61, 34, 102, 111, 111, 116, 110, 111, 116, 101, 45, 114, 101, 102,
+      101, 114, 101, 110, 99, 101, 34, 62, 60, 97, 32, 104, 114, 101, 102, 61, 34, 35 ]
+    ++ escape (piece false) name ++ [ 34, 62 ] ++ of_natural (number names name) ++ [ 60, 47, 97, 62, 60, 47, 115, 117,
+      112, 62 ]
+
+-- One event outside an image's text: what it writes, and the writer's state after it: whether the output ends a
+-- line, how deep in an image's text it is, that image's title, whether it is in a table's head, the table's
+-- alignments, the index of the row's next cell, and the footnote names that have numbers. With `raw` false, HTML in
+-- the text is escaped too.
+abbrev pub outside : Bool → Bool → List ℕ → Bool → List ℕ → ℕ → List (List ℕ) → events-Event
+    → List ℕ × Bool × ℕ × List ℕ × Bool × List ℕ × ℕ × List (List ℕ)
+outside _ nl t h a c n (Start tag) =
+    let r = start_tag nl h a c n tag in (r.0, r.1, opens tag, title_of t tag, r.2, r.3, r.4, r.5)
+outside _ nl t h a c n (End tag) = let r = end_tag nl h c tag in (r.0, r.1, 0, t, r.2, a, r.3, n)
+outside _ nl t h a c n (Text s) = (escape (piece true) s, ends_line s, 0, t, h, a, c, n)
+outside _ nl t h a c n (Code s) =
+    ([ 60, 99, 111, 100, 101, 62 ] ++ escape (piece true) s ++ [ 60, 47, 99, 111, 100, 101, 62 ], false, 0, t, h, a, c,
+     n)
+outside raw nl t h a c n (Html s) =
+    cond raw (s, after_write nl s, 0, t, h, a, c, n) (escape (piece true) s, ends_line s, 0, t, h, a, c, n)
+outside raw nl t h a c n (InlineHtml s) =
+    cond raw (s, after_write nl s, 0, t, h, a, c, n) (escape (piece true) s, ends_line s, 0, t, h, a, c, n)
+outside _ nl t h a c n SoftBreak = (newline, true, 0, t, h, a, c, n)
+outside _ nl t h a c n HardBreak = ([ 60, 98, 114, 32, 47, 62, 10 ], true, 0, t, h, a, c, n)
+outside _ nl t h a c n Rule = (line nl ++ [ 60, 104, 114, 32, 47, 62, 10 ], true, 0, t, h, a, c, n)
+outside _ nl t h a c n (TaskListMarker checked) = (checkbox checked, true, 0, t, h, a, c, n)
+outside _ nl t h a c n (FootnoteReference name) = (reference n name, false, 0, t, h, a, c, named n name)
 
 -- One event in the text of an image, `depth` levels in: only text, as an attribute.
-abbrev pub inside : Bool → ℕ → List ℕ → events-Event → List ℕ × Bool × ℕ × List ℕ
-inside nl depth title (Start _) = ([], nl, cond (ltb depth most) (depth + 1) depth, title)
-inside nl depth title (End _) = cond (eqb depth 1) (image_end title, false, 0, title) ([], nl, depth - 1, title)
-inside nl depth title (Text t) = (escape (piece false) t, ends_line t, depth, title)
-inside nl depth title (Code t) = (escape (piece false) t, ends_line t, depth, title)
-inside nl depth title (Html _) = ([], nl, depth, title)
-inside nl depth title (InlineHtml t) = (escape (piece false) t, ends_line t, depth, title)
-inside nl depth title SoftBreak = ([ 32 ], false, depth, title)
-inside nl depth title HardBreak = ([ 32 ], false, depth, title)
-inside nl depth title Rule = ([ 32 ], false, depth, title)
+abbrev pub inside : Bool → ℕ → List ℕ → List (List ℕ) → events-Event → List ℕ × Bool × ℕ × List ℕ × List (List ℕ)
+inside nl depth t n (Start _) = ([], nl, cond (ltb depth most) (depth + 1) depth, t, n)
+inside nl depth t n (End _) = cond (eqb depth 1) (image_end t, false, 0, t, n) ([], nl, depth - 1, t, n)
+inside nl depth t n (Text s) = (escape (piece false) s, ends_line s, depth, t, n)
+inside nl depth t n (Code s) = (escape (piece false) s, ends_line s, depth, t, n)
+inside nl depth t n (Html _) = ([], nl, depth, t, n)
+inside nl depth t n (InlineHtml s) = (escape (piece false) s, ends_line s, depth, t, n)
+inside nl depth t n SoftBreak = ([ 32 ], false, depth, t, n)
+inside nl depth t n HardBreak = ([ 32 ], false, depth, t, n)
+inside nl depth t n Rule = ([ 32 ], false, depth, t, n)
+inside nl depth t n (TaskListMarker true) = ([ 91, 120, 93 ], false, depth, t, n)
+inside nl depth t n (TaskListMarker false) = ([ 91, 32, 93 ], false, depth, t, n)
+inside nl depth t n (FootnoteReference name) =
+    ([ 91 ] ++ of_natural (number n name) ++ [ 93 ], nl, depth, t, named n name)
 
-abbrev pub write : Bool → Bool → ℕ → List ℕ → events-Event → List ℕ × Bool × ℕ × List ℕ
-write raw nl depth title event = cond (eqb depth 0) (outside raw nl title event) (inside nl depth title event)
+abbrev pub write : Bool → Bool → ℕ → List ℕ → Bool → List ℕ → ℕ → List (List ℕ) → events-Event
+    → List ℕ × Bool × ℕ × List ℕ × Bool × List ℕ × ℕ × List (List ℕ)
+write raw nl depth t h a c n event = cond (eqb depth 0) (outside raw nl t h a c n event)
+    (let r = inside nl depth t n event in (r.0, r.1, r.2, r.3, h, a, c, r.4))
 
 -- An image still open when the events end is ended.
 abbrev pub flush : ℕ → List ℕ → List ℕ
 flush depth title = cond (eqb depth 0) [] (image_end title)
 
-abbrev pub go : Bool → Bool → ℕ → List ℕ → List events-Event → List ℕ
-go _ _ depth title [] = flush depth title
-go raw nl depth title (event ∷ rest) =
-    let r = write raw nl depth title event in r.0 ++ go raw r.1 r.2 r.3 rest
+abbrev pub go : Bool → Bool → ℕ → List ℕ → Bool → List ℕ → ℕ → List (List ℕ) → List events-Event → List ℕ
+go _ _ depth t _ _ _ _ [] = flush depth t
+go raw nl depth t h a c n (event ∷ rest) =
+    let r = write raw nl depth t h a c n event in r.0 ++ go raw r.1 r.2 r.3 r.4 r.5 r.6 r.7 rest
 
 -- The HTML of the events, as pulldown-cmark's `push_html` writes it.
 abbrev pub html : List events-Event → List ℕ
-html events = go true true 0 [] events
+html events = go true true 0 [] true [] 0 [] events
 
 -- The same, with HTML in the events escaped as text.
 abbrev pub html_escaped : List events-Event → List ℕ
-html_escaped events = go false true 0 [] events
+html_escaped events = go false true 0 [] true [] 0 [] events
 
 -- ---- Reading text back
 

@@ -53,7 +53,9 @@
 > no `<` or `>` in text and no `"` or `'` in an attribute; the rules for thematic breaks, ATX heading openings and code
 > fence openings are their definitions. **Tested only:** that the events are CommonMark's (the 652 examples of the spec
 > and 40,000 random texts, all as the crate gives them), what `to_html` writes beyond being `push_html` of balanced
-> events, the other block and inline rules, and that the time grows with the length of the text. **Missing:** every
+> events, the other block and inline rules. **Slow:** a paragraph of many lines takes time that grows with the square of its
+> lines (40,000 short lines, 80 kB, took 2.9 s), so limit the length of a text from strangers; a fix is being made.
+> **Missing:** every
 > extension (tables, footnotes, strikethrough, task lists, smart punctuation, heading attributes, metadata blocks, math,
 > definition lists, wiki links, superscript and subscript, GFM block quotes), `Options`, broken-link callbacks,
 > `CowStr`, `TextMergeStream`, `push_html` to a `fmt::Write` or `io::Write`, and `Event`s for extensions. **Limits:**
@@ -91,7 +93,7 @@ print!("{}", pulldown_cmark::to_html("a < b & \"c\"\n"));   // <p>a &lt; b &amp;
 | `push_html` writes its definition; text is escaped so that it reads back as itself, with no `<`, `>` in text or `"` in attributes | **Proved**, for all events |
 | Thematic breaks, ATX heading openings and code fence openings follow their definitions | **Proved**, for every line |
 | The events and the HTML are the crate's, and so CommonMark's | **Tested**, the spec's 652 examples and 40,000 random texts |
-| The time grows with the length of the text | **Measured**, on texts made to be slow, in [Benchmarks](#benchmarks) |
+| The time grows with the length of the text | **Not for a paragraph of many lines**, where it grows with the square; **measured** for the texts in [Benchmarks](#benchmarks) |
 
 ## Features
 
@@ -243,7 +245,8 @@ flowchart LR
 - `to_html` is proved to be `push_html` of balanced events, but not of which ones.
 - The rules of the spec other than thematic breaks, ATX openings and code fence openings: setext headings, list
   markers, HTML block starts, link reference definitions, emphasis, links and the rest.
-- That a parse takes time in proportion to the text. The benchmarks time texts made to be slow.
+- How long a parse takes. The benchmarks time some texts made to be slow, but a paragraph, or a quote, of many lines
+  takes time that grows with the square of its lines: 0.3 s for 10,000 lines of one character, 2.9 s for 40,000.
 
 ### What the proofs rest on
 
@@ -448,7 +451,8 @@ and `- ` for list items.
 
 This was a shared cloud machine with 32 cores, which others were using at the time, so small differences mean little.
 Each text takes about four times as long at four times the size, here and in the crate, so neither has a case that
-grows faster than the text among these. This crate parses the whole text into events first, holds each text as a
+grows faster than the text among these. None of them has a paragraph of thousands of lines, which this crate takes
+much longer for. This crate parses the whole text into events first, holds each text as a
 `String` of its own, and checks every event and range as it is added; that costs it about twice the crate's time.
 `bazel run //bench` and `cargo run --release` in `bench/rust` time the same source.
 

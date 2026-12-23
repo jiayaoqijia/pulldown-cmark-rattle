@@ -70,7 +70,7 @@ A program of yours that uses the library needs its own build, and gets its own p
 | Is every `String` of an event UTF-8? | The bytes of text, code, info strings, destinations and titles come from the text, entities and escapes, and are made into `String`s with `from_utf8`, which would give an empty string for bytes that are not UTF-8. The tests show the text in every case, so it is never taken there; it is not proved |
 | Is a range ever replaced by an empty one? | Never in the tests, which count them. Not proved |
 | Are the fixed numbers of rounds enough? | The walk of the block tree in `parse` (two rounds a block), `process_emphasis` (one round a delimiter and a byte), and the binary searches of the entity, punctuation, case folding and link definition tables stop after a number of rounds fixed in advance. The tests compare every result with the crate's, so they were enough there. A loop that stopped early would give other events, but still balanced ones with fitting ranges |
-| Does a parse take time in proportion to the text? | [Benchmarks](README.md#benchmarks), on texts made to be slow, and nothing is proved |
+| Does a parse take time in proportion to the text? | **No**, for a paragraph of many lines: there it grows with the square of the lines. Nothing about time is proved; [Benchmarks](README.md#benchmarks) has other texts |
 | Can a program run out of memory? | Nothing. That ends the program, and the theorem allows it |
 
 ## What the proofs rest on

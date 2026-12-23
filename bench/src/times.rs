@@ -188,12 +188,17 @@ fn case(k: usize, n: usize) -> String {
             t.push_str("|\n");
             t.push_str(&"x\n".repeat(n));
         }
-        _ => {
+        29 => {
             for i in 1..n + 1 {
                 t.push_str(&"`".repeat(i));
                 t.push_str("a ");
             }
         }
+        30 => {
+            t.push_str(&"*a_b ".repeat(n));
+            t.push_str(&"c* d_ ".repeat(n));
+        }
+        _ => t.push_str(&"[a]: <b\n".repeat(n)),
     }
     t
 }
@@ -229,6 +234,8 @@ const CASES: &[(&str, usize)] = &[
     ("lines -|- after a definition (extensions)", 2_500),
     ("n columns, n rows of x (extensions)", 250),
     ("backtick runs of lengths 1 to n", 100),
+    ("*a_b, then c* d_", 2_500),
+    ("lines [a]: <b", 10_000),
 ];
 
 /// How the time grows: each text at n, 2n and 4n, and the time at 4n over that at n (4 if it grows with the length).

@@ -66,11 +66,9 @@
 > before the row that passes that, where the crate leaves it short inside the table (1); some loops stop after a fixed
 > number of rounds that is proved to be enough only by the tests (named in [SOUNDNESS.md](SOUNDNESS.md)); a text whose
 > `<` or `&` is raw HTML gets through `push_html`, as in the crate, and only `push_html_escaped` escapes it; links may
-> point anywhere, `javascript:` too, so filter them in text from strangers. Two kinds of text take time
-> that grows with the square of their length: the HTML of many different footnotes (8,000 and their uses: 151 ms, the
-> crate 10 ms), and many unclosed emphases of two kinds that are closed in the wrong order (`*a_b ` 10,000 times, then
-> `c* d_ ` as often: 166 ms, the crate 4 ms). So limit the length of a text from strangers. The [whole
-> list](#what-is-missing) is below.
+> point anywhere, `javascript:` too, so filter them in text from strangers. The HTML of many different footnotes takes
+> time that grows with the square of their number (8,000 and their uses: 151 ms, the crate 10 ms). So limit the length
+> of a text from strangers. The [whole list](#what-is-missing) is below.
 
 `pulldown-cmark` reads Markdown as CommonMark defines it, and gives a stream of events: a start and an end around each
 paragraph, heading, list or emphasis, and text, code and breaks between them. With `Options` it also reads the tables,
@@ -108,7 +106,7 @@ of its own; `kind` names an event. All three are in [`example`](example/src/main
 | `push_html` writes its definition; text is escaped so that it reads back as itself, with no `<`, `>` in text or `"` in attributes | **Proved**, for all events |
 | Thematic breaks, ATX heading openings and code fence openings follow their definitions | **Proved**, for every line |
 | The events and the HTML are the crate's, and so CommonMark's and GFM's | **Tested**, 261,472 cases with and without options, of which 261,460 agree and 12 are known differences |
-| The time grows with the length of the text | **Measured**, on 48 kinds of text made to be slow, in [How the time grows](#how-the-time-grows); n different footnotes, and n emphases closed in the wrong order, take time that grows with n² |
+| The time grows with the length of the text | **Measured**, on 48 kinds of text made to be slow, in [How the time grows](#how-the-time-grows); n different footnotes take time that grows with n² |
 
 ## Features
 
@@ -280,7 +278,7 @@ flowchart LR
   where a table starts and ends, how a row is cut into cells, which tildes strike through, where a task list marker
   is, and where a footnote definition ends and which references it takes.
 - That a parse takes time in proportion to the text. The benchmarks time 22 kinds of texts made to be slow, at three
-  sizes; the HTML of n different footnotes, and n emphases closed in the wrong order, take time that grows with n².
+  sizes; the HTML of n different footnotes takes time that grows with n².
 
 ### What the proofs rest on
 
@@ -595,16 +593,20 @@ text grows with n², and 16 is what a time that grows with the length gives ther
 | lines `-\|-` after a definition † | 2,500 | 7.8 ms | 3.0 ms | 4.4 | 4.0 |
 | n columns, n rows of `x` † | 250 | 45.4 ms | 13.3 ms | 6.2 | 4.4 |
 | backtick runs of lengths 1 to n ‡ | 100 | 631 µs | 204 µs | 10.1 | 5.6 |
+| `*a_b `, then `c* d_ ` | 2,500 | 14.4 ms | 3.9 ms | 5.5 | 4.0 |
+| lines `[a]: <b` | 10,000 | 97.4 ms | 20.1 ms | 4.7 | 4.2 |
 
-Two kinds of text grow faster than their length. One is not in the table: `*a_b ` n times and then `c* d_ ` n times took
-12, 44 and 166 ms at n = 2,500, 5,000 and 10,000, where the crate took 0.9, 1.9 and 3.9 ms; 22 other kinds were timed
-with it, and grew with their length. The other is footnotes: the HTML writer numbers a footnote by looking for its name
+Only footnotes grow faster than their length: the HTML writer numbers a footnote by looking for its name
 among those that it numbered before, which its proved contract describes, so n different footnotes take time that grows with n². The
 other rows at 5 to 7 stay there at four times their sizes (unclosed `<` 5.4, entities 5.5 at n = 40,000), where a
 row that grows with the square comes near 16; the crate's are at 4.
 
 These rows grew with the square before, and why:
 
+- `*a_b ` n times, then `c* d_ ` n times (12, 44 and 166 ms at n = 2,500, 5,000 and 10,000, the crate 0.9, 1.9 and 3.9
+  ms): an emphasis closer that finds no opener of its kind keeps a bound, so that the next one looks no lower. When
+  the run at the bound was used up by a closer of the other kind and taken out, the bound named a run no longer in the
+  list, and the next closer looked down to the bottom. Now a bound moves to the run before the one taken out;
 - the lines of a paragraph, a quote or a list item: each event found its line from the paragraph's first line, and a
   line joined all the lines before it to look for a table's head. Now an event finds its line by halving, and the
   lines are joined only when the first can start a link reference definition, until they are known to stop;

@@ -6,6 +6,7 @@
 
 ghost { from Rattle.core.specs.Text.Str use IsRange };
 ghost { from Rattle.pulldown_cmark.types use Start };
+ghost { from native.List use take };
 
 /// What a start event opens.
 #[derive(Drop)]
@@ -24,6 +25,15 @@ pub enum Tag {
     /// The kind of link (see `inline`), its destination and its title.
     Link(u8, String, String),
     Image(u8, String, String),
+    /// A table, with the alignment of each column: 0 none, 1 left, 2 center, 3 right.
+    Table(Vec<u8>),
+    /// The row of a table's head.
+    TableHead,
+    TableRow,
+    TableCell,
+    Strikethrough,
+    /// A footnote's definition, with its name as written.
+    FootnoteDefinition(String),
 }
 
 /// What an end event closes.
@@ -41,6 +51,12 @@ pub enum TagEnd {
     Strong,
     Link,
     Image,
+    Table,
+    TableHead,
+    TableRow,
+    TableCell,
+    Strikethrough,
+    FootnoteDefinition,
 }
 
 #[derive(Drop)]
@@ -54,6 +70,10 @@ pub enum Event {
     SoftBreak,
     HardBreak,
     Rule,
+    /// A task list's box, and whether it is checked.
+    TaskListMarker(bool),
+    /// A footnote's reference, with the name as written.
+    FootnoteReference(String),
 }
 
 /// The end of a tag.
@@ -72,10 +92,64 @@ pub fn end_of(tag: &Tag) -> TagEnd
         Tag::Strong => TagEnd::Strong,
         Tag::Link(..) => TagEnd::Link,
         Tag::Image(..) => TagEnd::Image,
+        Tag::Table(_) => TagEnd::Table,
+        Tag::TableHead => TagEnd::TableHead,
+        Tag::TableRow => TagEnd::TableRow,
+        Tag::TableCell => TagEnd::TableCell,
+        Tag::Strikethrough => TagEnd::Strikethrough,
+        Tag::FootnoteDefinition(_) => TagEnd::FootnoteDefinition,
     }
 }
 
-/// The events made so far, the tags still open, and their ranges.
+/// Whether an end is a row's, the head's too.
+fn is_row_end(tag: TagEnd) -> bool
+    ensures { result ≡ eqb (specs.table_end tag) 2 }
+{
+    match tag {
+        TagEnd::TableHead | TagEnd::TableRow => true,
+        _ => false,
+    }
+}
+
+/// Whether an end is a table's.
+fn is_table_end(tag: TagEnd) -> bool
+    ensures { result ≡ eqb (specs.table_end tag) 1 }
+{
+    match tag {
+        TagEnd::Table => true,
+        _ => false,
+    }
+}
+
+/// Whether the emitter leaves a start out: a table in a table, or a cell past the last column of its row.
+fn refuses(width: usize, count: usize, inside: bool, tag: &Tag) -> bool
+    ensures { result ≡ specs.refuses width count inside tag.now }
+{
+    match tag {
+        Tag::Table(_) => inside,
+        Tag::TableCell => inside && width <= count,
+        _ => false,
+    }
+}
+
+/// What opening `tag` makes of the open table's columns, the cells of its open row so far, and whether a table is
+/// open.
+fn cells_of(width: usize, count: usize, inside: bool, tag: &Tag) -> (usize, usize, bool)
+    requires { specs.refuses width count inside tag.now ≡ false }
+    requires bounded { inside ≡ true → count ≤ width }
+    ensures { specs.cells_open (width, count, inside) tag.now ≡ Some result }
+    ensures bounded { result.2 ≡ true → result.1 ≤ result.0 }
+{
+    match tag {
+        Tag::Table(aligns) => (aligns.len(), 0, true),
+        Tag::TableHead | Tag::TableRow => (width, 0, inside),
+        Tag::TableCell => (width, count.saturating_add(1), inside),
+        _ => (width, count, inside),
+    }
+}
+
+/// The events made so far, the tags still open, and their ranges; and of the open table, its columns and the cells
+/// of its open row so far.
 #[derive(Drop)]
 pub struct Emitter<'a> {
     text: &'a str,
@@ -83,9 +157,14 @@ pub struct Emitter<'a> {
     ranges: Vec<(usize, usize)>,
     stack: Vec<(TagEnd, usize, usize)>,
     bad: usize,
+    width: usize,
+    count: usize,
+    inside: bool,
     ghost nested: { specs.run (Some []) events ≡ Some (specs.ends stack) },
     ghost fit: { specs.Fits text.now ranges × specs.FitsOpen text.now stack },
     ghost paired: { length events ≡ length ranges },
+    ghost rows: { specs.cells_run (Some (0, 0, false)) events ≡ Some (width, count, inside) },
+    ghost bounded: { inside ≡ true → count ≤ width },
 }
 
 /// What the parser gives: events, the range of each, and how many ranges did not fit and became (0, 0).
@@ -101,7 +180,16 @@ impl<'a> Emitter<'a> {
         ensures { result.text.now ≡ text.now }
         ensures empty { (result.events ≡ []) × (result.stack ≡ []) }
     {
-        Emitter { text, events: Vec::new(), ranges: Vec::new(), stack: Vec::new(), bad: 0 }
+        Emitter {
+            text,
+            events: Vec::new(),
+            ranges: Vec::new(),
+            stack: Vec::new(),
+            bad: 0,
+            width: 0,
+            count: 0,
+            inside: false,
+        }
     }
 
     /// A range of the text: itself if it is one, else the empty range at 0.
@@ -111,6 +199,9 @@ impl<'a> Emitter<'a> {
         ensures kept {
             (self.new.events ≡ self.old.events) × (self.new.ranges ≡ self.old.ranges)
               × (self.new.stack ≡ self.old.stack)
+        }
+        ensures cells {
+            (self.new.width ≡ self.old.width) × (self.new.count ≡ self.old.count) × (self.new.inside ≡ self.old.inside)
         }
         ensures exact { IsRange self.old.text.now s e → (result.0 ≡ s) × (result.1 ≡ e) }
     {
@@ -122,24 +213,89 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Opens a tag at the range `s..e`.
+    /// Opens a tag at the range `s..e`, unless it is a table in a table or a cell past the last column of its row.
     pub fn open(&mut self, tag: Tag, s: usize, e: usize)
-        ensures { self.new.events ≡ self.old.events ++ [ Start tag ] }
+        ensures {
+            self.new.events
+              ≡ self.old.events ++ cond (specs.refuses self.old.width self.old.count self.old.inside tag) [] [ Start tag ]
+        }
         ensures same { self.new.text.now ≡ self.old.text.now }
     {
+        if refuses(self.width, self.count, self.inside, &tag) {
+            return;
+        }
+        self.push_open(tag, s, e);
+    }
+
+    fn push_open(&mut self, tag: Tag, s: usize, e: usize)
+        requires { specs.refuses self.old.width self.old.count self.old.inside tag ≡ false }
+        ensures { self.new.events ≡ self.old.events ++ [ Start tag ] }
+        ensures same { self.new.text.now ≡ self.old.text.now }
+        ensures top { (r : ℕ × ℕ) × (self.new.stack ≡ self.old.stack ++ [ (specs.end_of tag, r.0, r.1) ]) }
+        ensures cells {
+            specs.cells_open (self.old.width, self.old.count, self.old.inside) tag
+              ≡ Some (self.new.width, self.new.count, self.new.inside)
+        }
+    {
         let r = self.fit(s, e);
+        let (width, count, inside) = cells_of(self.width, self.count, self.inside, &tag);
+        self.width = width;
+        self.count = count;
+        self.inside = inside;
         self.stack.push((end_of(&tag), r.0, r.1));
         self.events.push(Event::Start(tag));
         self.ranges.push(r);
     }
 
-    /// Closes the tag opened last, if there is one, with its own end.
+    /// Closes the tag opened last, if there is one, with its own end. A row of a table gets empty cells first, up
+    /// to the table's columns.
     pub fn close(&mut self)
         ensures same { self.new.text.now ≡ self.old.text.now }
         ensures shrinks { length self.new.stack ≡ length self.old.stack - 1 }
     {
+        let (row, s, e) = match self.stack.last() {
+            Some(&(tag, s, e)) => (is_row_end(tag), s, e),
+            None => (false, 0, 0),
+        };
+        if row && self.inside {
+            for k in self.count..self.width {
+                self.empty_cell(s, e);
+            }
+        }
+        self.close_plain();
+    }
+
+    /// An empty cell at the range `s..e`, if a table is open and its row has room.
+    fn empty_cell(&mut self, s: usize, e: usize)
+        ensures same { self.new.text.now ≡ self.old.text.now }
+        ensures stack { self.new.stack ≡ self.old.stack }
+        ensures cells {
+            (self.new.width ≡ self.old.width) × (self.new.inside ≡ self.old.inside)
+              × (self.new.count ≡ cond (self.old.inside && ltb self.old.count self.old.width) (self.old.count + 1)
+                  self.old.count)
+        }
+    {
+        if self.inside && self.count < self.width {
+            self.push_open(Tag::TableCell, s, e);
+            self.close_plain();
+        }
+    }
+
+    fn close_plain(&mut self)
+        requires { specs.ClosesFine (specs.ends self.old.stack) self.old.width self.old.count self.old.inside }
+        ensures same { self.new.text.now ≡ self.old.text.now }
+        ensures shrinks { length self.new.stack ≡ length self.old.stack - 1 }
+        ensures stack { self.new.stack ≡ take (length self.old.stack - 1) self.old.stack }
+        ensures cells {
+            (self.new.width ≡ self.old.width) × (self.new.count ≡ self.old.count)
+              × (self.new.inside ≡ (self.old.inside && not (specs.closes_table (specs.ends self.old.stack))))
+        }
+    {
         match self.stack.pop() {
             Some((tag, s, e)) => {
+                if is_table_end(tag) {
+                    self.inside = false;
+                }
                 self.events.push(Event::End(tag));
                 self.ranges.push((s, e));
             }
@@ -177,11 +333,12 @@ impl<'a> Emitter<'a> {
         ensures { specs.Balanced result.events }
         ensures fit { specs.Fits self.text.now result.ranges }
         ensures paired { length result.events ≡ length result.ranges }
+        ensures rows { specs.RowsFull result.events }
     {
         for _ in 0..self.stack.len() {
             self.close();
         }
-        let Emitter { text: _, events, ranges, stack, bad } = self;
+        let Emitter { text: _, events, ranges, stack, bad, width: _, count: _, inside: _ } = self;
         Parsed { events, ranges, bad }
     }
 }

@@ -1,0 +1,80 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Facts about the check of table rows, for the emitter.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.pulldown_cmark.specs use IsLeaf, ClosesFine, cells_after, cells_close, cells_run, cells_step, ends, table_end
+from Rattle.pulldown_cmark.types use
+    Code, End, FootnoteReference, HardBreak, Html, InlineHtml, Rule, SoftBreak, Start, TaskListMarker, Text,
+    events-Event, events-TagEnd
+from Rattle.pulldown_cmark.crate.proofs.Events use ends_pop, some_below
+from native.List use get_elem?, take
+from std.Path use ap, refl, sym, ◌∙◌
+
+pub cells_run_nil : (o : Option (ℕ × ℕ × Bool)) → cells_run o [] ≡ o
+cells_run_nil None = refl
+cells_run_nil (Some _) = refl
+
+-- One more event at the end is one more step.
+pub cells_run_snoc : (o : Option (ℕ × ℕ × Bool)) (es : List events-Event) (e : events-Event)
+    → cells_run o (es ++ [ e ]) ≡ cells_after (cells_run o es) e
+cells_run_snoc None _ _ = refl
+cells_run_snoc (Some st) [] e = cells_run_nil (cells_step st e)
+cells_run_snoc (Some st) (x ∷ xs) e = cells_run_snoc (cells_step st x) xs e
+
+-- Closing what may be closed keeps the columns and the cells, and leaves a table when it is a table's end.
+cells_close_at : (n w c : ℕ) (i : Bool) → (eqb n 2 && i && not (eqb c w)) ≡ false
+    → cond {A = Option (ℕ × ℕ × Bool)} (eqb n 1) (Some (w, c, false)) (cond (eqb n 2) (cond (not i || eqb c w) (Some (w, c, i)) None)
+        (Some (w, c, i)))
+      ≡ Some (w, c, i && not (eqb n 1))
+cells_close_at n w c i h = grind
+
+pub cells_close_fine : (top : events-TagEnd) (rest : List events-TagEnd) (w c : ℕ) (i : Bool)
+    → ClosesFine (top ∷ rest) w c i → cells_close (w, c, i) top ≡ Some (w, c, i && not (eqb (table_end top) 1))
+cells_close_fine top _ w c i h = cells_close_at (table_end top) w c i h
+
+pub closes_fine_full : (es : List events-TagEnd) (w c : ℕ) (i : Bool) → c ≡ w → ClosesFine es w c i
+closes_fine_full [] _ _ _ _ = tt
+closes_fine_full (top ∷ _) w c i h = grind
+
+pub closes_fine_out : (es : List events-TagEnd) (w c : ℕ) → ClosesFine es w c false
+closes_fine_out [] _ _ = tt
+closes_fine_out (top ∷ _) w c = grind
+
+pub closes_fine_empty : (stack : List (events-TagEnd × ℕ × ℕ)) (w c : ℕ) (i : Bool)
+    → length stack ≡ 0 → ClosesFine (ends stack) w c i
+closes_fine_empty [] _ _ _ _ = tt
+closes_fine_empty (_ ∷ _) _ _ _ h = absurd (omega only (h))
+
+closes_fine_cons : (top : events-TagEnd) (rest : List events-TagEnd) (w c : ℕ) (i : Bool)
+    → eqb (table_end top) 2 ≡ false → ClosesFine (top ∷ rest) w c i
+closes_fine_cons top _ w c i h = grind
+
+pub closes_fine_top : (stack : List (events-TagEnd × ℕ × ℕ)) (top : events-TagEnd × ℕ × ℕ) (w c : ℕ) (i : Bool)
+    → get_elem? stack (length stack - 1) ≡ Some top → eqb (table_end top.0) 2 ≡ false → ClosesFine (ends stack) w c i
+closes_fine_top stack top w c i got h =
+    let len : length stack ≡ suc (length stack - 1) = omega only (some_below stack (length stack - 1) top got) in
+    let e = ends_pop stack (length stack - 1) top len got in
+    rw e (closes_fine_cons top.0 (ends (take (length stack - 1) stack)) w c i h)
+
+pub ends_nil : (stack : List (events-TagEnd × ℕ × ℕ)) → length stack ≡ 0 → ends stack ≡ []
+ends_nil [] _ = refl
+ends_nil (_ ∷ _) h = absurd (omega only (h))
+
+-- A leaf leaves the check as it is.
+pub step_cells : (st : ℕ × ℕ × Bool) (e : events-Event) → IsLeaf e → cells_after (Some st) e ≡ Some st
+step_cells st (Text _) _ = refl
+step_cells st (Code _) _ = refl
+step_cells st (Html _) _ = refl
+step_cells st (InlineHtml _) _ = refl
+step_cells st SoftBreak _ = refl
+step_cells st HardBreak _ = refl
+step_cells st Rule _ = refl
+step_cells st (TaskListMarker _) _ = refl
+step_cells st (FootnoteReference _) _ = refl
+step_cells st (Start _) h = absurd h
+step_cells st (End _) h = absurd h

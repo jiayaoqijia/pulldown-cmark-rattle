@@ -4,7 +4,7 @@
 #[path = "../../src/times.rs"]
 mod times;
 
-use pulldown_cmark::{html, Parser};
+use pulldown_cmark::{html, Options, Parser};
 
 pub(crate) fn events(t: &str) -> usize {
     Parser::new(t).count()
@@ -16,6 +16,20 @@ pub(crate) fn html(t: &str) -> usize {
     s.len()
 }
 
+pub(crate) fn html_gfm(t: &str) -> usize {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
+    let mut s = String::new();
+    html::push_html(&mut s, Parser::new_ext(t, options));
+    s.len()
+}
+
 fn main() {
-    times::all();
+    if std::env::args().any(|a| a == "growth") {
+        times::growth();
+    } else {
+        times::all();
+    }
 }

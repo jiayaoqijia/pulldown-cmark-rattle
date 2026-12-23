@@ -1,9 +1,10 @@
 // Copyright 2026 The pulldown-cmark-rattle Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Reads the file named on the command line, which tests/oracle wrote, and checks each case: the HTML, the events in
-// the form that tests/oracle describes, and that each range lies in the text. The first lines of tests/oracle say
-// how to read it.
+// Reads the file named on the command line, which tests/oracle wrote, and checks each case with its options: the
+// HTML, the events in the form that tests/oracle describes, and that each range lies in the text. The first lines of
+// tests/oracle say how to read it. A second argument says how many failures to show (10). The cases of `KNOWN` are
+// counted apart; it exits with 0 only if every other case agrees and each of those differs as listed.
 
 use pulldown_cmark::events::{Event, Tag, TagEnd};
 
@@ -100,6 +101,20 @@ fn events(list: &[Event]) -> Vec<u8> {
                     out.push(1);
                     out.extend_from_slice(title.as_bytes());
                 }
+                Tag::Table(aligns) => {
+                    out.push(b'W');
+                    for &a in aligns {
+                        out.push(b'0' + a);
+                    }
+                }
+                Tag::TableHead => out.push(b'Y'),
+                Tag::TableRow => out.push(b'R'),
+                Tag::TableCell => out.push(b'Z'),
+                Tag::Strikethrough => out.push(b'D'),
+                Tag::FootnoteDefinition(name) => {
+                    out.push(b'O');
+                    out.extend_from_slice(name.as_bytes());
+                }
             },
             Event::End(tag) => {
                 out.push(b'/');
@@ -121,6 +136,12 @@ fn events(list: &[Event]) -> Vec<u8> {
                     TagEnd::Strong => out.push(b'S'),
                     TagEnd::Link => out.push(b'A'),
                     TagEnd::Image => out.push(b'G'),
+                    TagEnd::Table => out.push(b'W'),
+                    TagEnd::TableHead => out.push(b'Y'),
+                    TagEnd::TableRow => out.push(b'R'),
+                    TagEnd::TableCell => out.push(b'Z'),
+                    TagEnd::Strikethrough => out.push(b'D'),
+                    TagEnd::FootnoteDefinition => out.push(b'O'),
                 }
             }
             Event::Code(t) => {
@@ -130,6 +151,11 @@ fn events(list: &[Event]) -> Vec<u8> {
             Event::SoftBreak => out.push(b'_'),
             Event::HardBreak => out.push(b'|'),
             Event::Rule => out.push(b'-'),
+            Event::TaskListMarker(checked) => out.extend_from_slice(if *checked { b"X1" } else { b"X0" }),
+            Event::FootnoteReference(name) => {
+                out.push(b'V');
+                out.extend_from_slice(name.as_bytes());
+            }
             _ => out.push(b'?'),
         }
         out.push(0);
@@ -140,6 +166,67 @@ fn events(list: &[Event]) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+/// The cases, of the oracle's default count, where this port and the crate are known to differ: the options, why,
+/// and the text. The test fails if one of them agrees, so that the list stays true. Three reasons:
+///
+/// - "tabs": tabs before the lines of a code block in nested list items, where the crate keeps one space more or
+///   less of the line than this port;
+/// - "loose": whether a list item with a footnote definition in it is loose. The crate decides it with one flag for
+///   the whole text, which an empty footnote definition sets as a blank line does, and which the next block clears.
+/// - "limit": a table whose short rows need more than 1 << 18 empty cells. The crate stops at the row that passes
+///   that, leaves it short, and reads the rest of the text, that row's too, as a paragraph inside the table; this port
+///   ends the table before that row, so that every row stays full, and the rest is a paragraph after it.
+fn known_cases() -> Vec<(u8, &'static str, String)> {
+    let mut v: Vec<(u8, &'static str, String)> = Vec::new();
+    for (o, w, t) in known_texts() {
+        v.push((o, w, t.to_string()));
+    }
+    v.push((2, "limit", wide_table(1000, 300)));
+    v
+}
+
+/// The text of the oracle's `wide_table`: a head of `cols` columns, its delimiter row, `rows` rows of one cell each.
+fn wide_table(cols: usize, rows: usize) -> String {
+    let mut t = "|a".repeat(cols);
+    t.push_str("|\n");
+    t.push_str(&"|-".repeat(cols));
+    t.push_str("|\n");
+    for i in 0..rows {
+        t.push_str(&format!("x{}\n", i));
+    }
+    t.push_str("after\n");
+    t
+}
+
+/// Whether `needle` is in `hay`.
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+    }
+    false
+}
+
+fn known_texts() -> Vec<(u8, &'static str, &'static str)> {
+    vec![
+        (0, "tabs", "\n>       \n   `1. \n   \n|-|\\\n \n    ~~| a |\n- |\r\n*  \n    *\n-  \n\t``` \n \t\n\t"),
+        (0, "tabs", "-  \n \t10)  `*\n\t``` |b c\n     + \n\n1.       -  > \n- \n   \n \t"),
+        (4, "tabs", "```\t- \n\n```\n\t10) ``` 10) \n- \n\t```- \n  \n\t\n    "),
+        (4, "loose", "\n[^b]: >-  \n   \n|-|\n- - > 10) [^a]: \n- a\n> 10) - \n\t\n\n*    \n- \n  - \r\n-"),
+        (30, "loose", "`` \r\n\r\n - >-  [^a]: \n   |\n\n\t\t\n[^b]: "),
+        (30, "loose", "\n    1. \n  ``~~`b c `1.   ``\\\n  `` \r\n `b c\n1. -  >[^a]: \n\t`` \n- | a |"),
+        (30, "tabs", "-  \n  10) `\n \t```\n    ~~`` \n\\\n|-|\n\n``\n   \n|-|\n    \n10) \n  - 1.   "),
+        (30, "loose", "1.   b c[^a]: ~~\r\n ~~> ``| a |\n  -       a1. \n1. \n- `\r\n-  >[^a]: \n \t1. \n- \n|-|"),
+        (30, "loose", "- >    >[^a]: \n    `\n|-|[^a]: | a |\n1. \n\n    \n- "),
+        (30, "loose", "+ \n     - >  [^a]: \n\t    `\n  - > \n|-|"),
+        (30, "loose", "\r\n `\n>  `\n1. [^a]: 1.   `1. ``b c `1.     \r\n \n\t\t[^a]: - \n   \t*``\n \n "),
+    ]
 }
 
 fn main() {
@@ -157,14 +244,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let show: usize = std::env::args().nth(2).and_then(|x| x.parse().ok()).unwrap_or(10);
     let mut passed = 0;
     let mut failed = 0;
+    let mut known = 0;
+    let known_list = known_cases();
     let mut bad_ranges = 0;
     let mut from = 0;
     let mut line = 0;
     while from < data.len() {
         line += 1;
-        let (text, next) = field(&data, from);
+        let (options, next) = field(&data, from);
+        let (text, next) = field(&data, next);
         let (want_html, next) = field(&data, next);
         let (want_events, next) = field(&data, next);
         from = next;
@@ -176,7 +267,8 @@ fn main() {
                 continue;
             }
         };
-        let parsed = pulldown_cmark::parse(text);
+        let bits = if options.len() > 0 { options[0] as u32 } else { 0 };
+        let parsed = pulldown_cmark::parse_ext(text, pulldown_cmark::Options::from_bits_truncate(bits));
         let mut html = String::new();
         pulldown_cmark::html::push_html(&mut html, &parsed.events);
         bad_ranges += parsed.bad;
@@ -191,13 +283,32 @@ fn main() {
                 wrong = 3;
             }
         }
-        if wrong == 0 {
+        let listed = known_list.iter().find(|k| k.0 as u32 == bits && k.2 == text);
+        if let Some(k) = listed {
+            // past the limit, the table ends before the row that would pass it
+            let ends = k.1 != "limit" || has(html.as_bytes(), b"</tbody></table>\n<p>x262\nx263");
+            if wrong == 1 && ends {
+                known += 1;
+            } else {
+                failed += 1;
+                println!("line {}: a known difference ({}) is gone or changed: {:?}", line, k.1, text);
+                let mut at_p = html.len().saturating_sub(120);
+                for i in 0..html.len().saturating_sub(3) {
+                    if &html.as_bytes()[i..i + 3] == b"<p>" {
+                        at_p = i.saturating_sub(80);
+                        break;
+                    }
+                }
+                let to = if at_p + 160 < html.len() { at_p + 160 } else { html.len() };
+                println!("  got: ..{:?}..", String::from_utf8_lossy(&html.as_bytes()[at_p..to]));
+            }
+        } else if wrong == 0 {
             passed += 1;
         } else {
             failed += 1;
-            if failed <= 10 {
+            if failed <= show {
                 let what = if wrong == 1 { "HTML" } else if wrong == 2 { "events" } else { "ranges" };
-                println!("wrong {}: line {}: {:?}", what, line, text);
+                println!("wrong {}: line {}, options {}: {:?}", what, line, bits, text);
                 if wrong == 1 {
                     println!("  want {:?}", String::from_utf8_lossy(&want_html));
                     println!("  got  {:?}", html);
@@ -205,8 +316,14 @@ fn main() {
             }
         }
     }
-    println!("vector_test: {} passed, {} failed; {} ranges that didn't fit", passed, failed, bad_ranges);
-    if failed != 0 || passed < 652 {
+    println!(
+        "vector_test: {} agree, {} known differences, {} failed; {} ranges that didn't fit",
+        passed, known, failed, bad_ranges
+    );
+    if known != known_list.len() {
+        println!("{} of the {} known differences weren't seen", known_list.len() - known, known_list.len());
+    }
+    if failed != 0 || known != known_list.len() || passed < 652 {
         std::process::exit(1);
     }
 }

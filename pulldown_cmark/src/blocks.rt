@@ -3,9 +3,11 @@
 
 //! The first pass: the lines of the text become a tree of blocks, as in the CommonMark spec's appendix.
 
-use crate::refs::{Refs, scan_refdef};
+use crate::refs::{Refs, foot_label, never_def, scan_refdef};
 use crate::scan;
-use crate::util::{add, at, id_at, is_ascii_ws, is_eol, is_space_tab, last_id, push_slice, sub};
+use crate::util::{
+    add, at, id_at, is_ascii_punct, is_ascii_ws, is_eol, is_space_tab, is_ws_no_nl, last_id, push_slice, sub,
+};
 
 pub const ROOT: u8 = 0;
 pub const QUOTE: u8 = 1;
@@ -17,6 +19,26 @@ pub const ICODE: u8 = 6;
 pub const FCODE: u8 = 7;
 pub const HTML: u8 = 8;
 pub const RULE: u8 = 9;
+pub const TABLE: u8 = 10;
+/// A footnote's definition.
+pub const FOOT: u8 = 11;
+
+/// The extensions, as the bits of the crate's `Options`.
+pub const TABLES: u32 = 1 << 1;
+pub const FOOTNOTES: u32 = 1 << 2;
+pub const STRIKETHROUGH: u32 = 1 << 3;
+pub const TASKLISTS: u32 = 1 << 4;
+
+/// The empty cells that the crate adds to the short rows of a table, at most: a row that would need more ends it.
+pub const MAX_FILLED: usize = 1 << 18;
+
+/// A row of a table: where it is, and for each cell its range and the range of its text.
+#[derive(Drop)]
+pub struct Row {
+    pub start: usize,
+    pub end: usize,
+    pub cells: Vec<(usize, usize, usize, usize)>,
+}
 
 /// A line of a block: `spaces` spaces, then `text[start..end]`.
 #[derive(Clone, Copy, Drop)]
@@ -59,7 +81,26 @@ pub struct Block {
     pub content: Vec<u8>,
     pub map: Vec<(usize, usize)>,
     pub skip: usize,
+    /// The lazy lines whose first container that didn't continue is a list item or a footnote definition: their
+    /// numbers in `lines`, and once the text is read, where they start in `content`. See `inline::parse`.
+    pub lazy: Vec<usize>,
     pub removed: bool,
+    // tables
+    pub aligns: Vec<u8>,
+    pub rows: Vec<Row>,
+    /// The empty cells added to a table's short rows so far; the crate adds at most `MAX_FILLED`.
+    pub filled: usize,
+    /// A task list's box that the block starts with: 0 none, 1 open, 2 checked; and its range.
+    pub task: u8,
+    pub task_s: usize,
+    pub task_e: usize,
+    /// A paragraph after a task list's box: it has no link reference definitions.
+    pub no_refs: bool,
+    /// The link reference definitions at its start are known to stop before a line that is not one, so that no later
+    /// line can be a table's head.
+    pub refs_stop: bool,
+    /// The name of a footnote's definition.
+    pub label: Vec<u8>,
 }
 
 fn new_block(kind: u8, start_line: usize, start: usize) -> Block {
@@ -87,7 +128,17 @@ fn new_block(kind: u8, start_line: usize, start: usize) -> Block {
         content: Vec::new(),
         map: Vec::new(),
         skip: 0,
+        lazy: Vec::new(),
         removed: false,
+        aligns: Vec::new(),
+        rows: Vec::new(),
+        task: 0,
+        task_s: 0,
+        task_e: 0,
+        no_refs: false,
+        refs_stop: false,
+        filled: 0,
+        label: Vec::new(),
     }
 }
 
@@ -113,10 +164,14 @@ struct P<'a> {
     fns_col: usize,
     indent: usize,
     blank: bool,
+    /// The extensions that are on.
+    opts: u32,
+    /// A task list's box found on this line, for the paragraph that the line starts.
+    pending_task: (u8, usize, usize),
 }
 
-/// The block tree of a text.
-pub fn parse(t: &[u8]) -> Doc {
+/// The block tree of a text, with the extensions `opts`.
+pub fn parse(t: &[u8], opts: u32) -> Doc {
     let mut p = P {
         t,
         blocks: Vec::new(),
@@ -131,6 +186,8 @@ pub fn parse(t: &[u8]) -> Doc {
         fns_col: 0,
         indent: 0,
         blank: false,
+        opts,
+        pending_task: (0, 0, 0),
     };
     p.blocks.push(new_block(ROOT, 0, 0));
     p.open.push(0);
@@ -161,7 +218,35 @@ pub fn parse(t: &[u8]) -> Doc {
     for _ in 0..p.open.len() {
         p.close_top();
     }
+    p.refs.seal();
     Doc { blocks: p.blocks, refs: p.refs }
+}
+
+/// The first position from `i` on, up to `e`, that is not a space, a tab, or a vertical tab or form feed.
+fn skip_ws(t: &[u8], i: usize, e: usize) -> usize {
+    let mut k = i;
+    for j in i..e {
+        if !is_ws_no_nl(at(t, j)) {
+            break;
+        }
+        k = j + 1;
+    }
+    k
+}
+
+/// Where the link reference definitions at the start of `c` end.
+fn refs_end(c: &[u8]) -> usize {
+    let mut pos: usize = 0;
+    // each definition takes at least one byte
+    for _ in 0..c.len() + 1 {
+        let q = scan::skip_space_tab(c, pos, c.len());
+        let r = scan_refdef(c, q);
+        if r.end <= pos {
+            break;
+        }
+        pos = r.end;
+    }
+    pos
 }
 
 /// Columns to the next tab stop.
@@ -457,6 +542,19 @@ impl<'a> P<'a> {
                     None => 0,
                 };
                 ty <= 5 || ty >= 8 || !self.blank
+            } else if k == FOOT {
+                if self.indent >= 4 {
+                    self.advance(4, true);
+                    true
+                } else if self.blank {
+                    let n = sub(self.fns, self.pos);
+                    self.advance(n, false);
+                    true
+                } else {
+                    false
+                }
+            } else if k == TABLE {
+                !self.blank && !self.ends_table(self.fns) && !self.empty_row(self.fns) && !self.overfills(b)
             } else if k == PARA {
                 !self.blank
             } else {
@@ -467,6 +565,12 @@ impl<'a> P<'a> {
                 break;
             }
             matched += 1;
+        }
+        self.pending_task = (0, 0, 0);
+        let mut table_line = false;
+        if all_matched && self.opts & TABLES != 0 && self.kind(self.tip()) == PARA {
+            let p = self.tip();
+            table_line = self.table_start(p);
         }
         // `matched` open blocks continue: the last of them is open[matched - 1].
         let last_matched = id_at(self.open.as_slice(), sub(matched, 1));
@@ -480,12 +584,43 @@ impl<'a> P<'a> {
         // New blocks that start on this line: each one that lets another follow takes at least one byte.
         for _ in 0..add(sub(end, start), 1) {
             let ck = self.kind(container);
-            if ck == FCODE || ck == ICODE || ck == HTML {
+            if ck == FCODE || ck == ICODE || ck == HTML || ck == TABLE {
                 break;
             }
             self.find_nonspace();
             let indented = self.indent >= 4;
             let c = self.peek(self.fns);
+            if !indented && c == b'[' && self.opts & FOOTNOTES != 0 {
+                let (fend, key, name) = self.foot_start(self.fns);
+                if fend > 0 {
+                    let s = self.fns;
+                    self.close_unmatched(matched, &mut opened);
+                    for _ in 0..self.open.len() {
+                        let k = self.kind(self.tip());
+                        if k != PARA && k != TABLE {
+                            break;
+                        }
+                        self.close_top();
+                    }
+                    if self.kind(self.tip()) == LIST {
+                        self.close_top();
+                    }
+                    if self.kind(self.tip()) == FOOT {
+                        self.close_top();
+                    }
+                    container = self.add_child(FOOT, s);
+                    if let Some(x) = self.blocks.get_mut(container) {
+                        x.label = name;
+                    }
+                    self.refs.add_foot(key);
+                    self.pos = skip_ws(self.t, fend, self.line_end);
+                    // As the crate does it: the columns count again from here.
+                    self.col = 0;
+                    self.partial = false;
+                    maybe_lazy = false;
+                    continue;
+                }
+            }
             if !indented && c == b'>' {
                 let n = sub(add(self.fns, 1), self.pos);
                 self.advance(n, false);
@@ -584,6 +719,12 @@ impl<'a> P<'a> {
                     }
                 }
             }
+            if (ck == PARA || maybe_lazy) && self.opts & TABLES != 0 && self.table_interrupts() {
+                let s = self.fns;
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(PARA, s);
+                break;
+            }
             let rule = !indented
                 && !(ck == PARA && !all_matched)
                 && scan::thematic_break(self.t, self.fns, self.line_end);
@@ -648,6 +789,9 @@ impl<'a> P<'a> {
                         x.padding = padding;
                     }
                     maybe_lazy = false;
+                    if self.opts & TASKLISTS != 0 && self.task_marker(container) {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -697,6 +841,13 @@ impl<'a> P<'a> {
         if lazy {
             let mut l = self.rest();
             l.spaces = 0;
+            let first = self.kind(id_at(self.open.as_slice(), matched));
+            if first == ITEM || first == FOOT {
+                if let Some(x) = self.blocks.get_mut(old_tip) {
+                    let n = x.lines.len();
+                    x.lazy.push(n);
+                }
+            }
             self.add_line(old_tip, l);
             return;
         }
@@ -714,7 +865,23 @@ impl<'a> P<'a> {
         if fence_line {
             return;
         }
-        if ck == ICODE || ck == FCODE {
+        if ck == TABLE {
+            if !table_line {
+                let s = self.fns;
+                let n = match self.blocks.get(container) {
+                    Some(x) => x.aligns.len(),
+                    None => 0,
+                };
+                let missing = sub(n, self.cell_count(s, self.line_end, n));
+                let row = self.row(s, self.line_end, n);
+                let le = self.line_end;
+                if let Some(x) = self.blocks.get_mut(container) {
+                    x.rows.push(row);
+                    x.end = le;
+                    x.filled = add(x.filled, missing);
+                }
+            }
+        } else if ck == ICODE || ck == FCODE {
             let l = self.rest();
             self.add_line(container, l);
         } else if ck == HTML {
@@ -751,6 +918,15 @@ impl<'a> P<'a> {
             let eol = self.line_end < self.t.len();
             let l = Line { spaces: 0, start: s, end: self.line_end, eol };
             self.add_line(p, l);
+            let pt = self.pending_task;
+            if pt.0 != 0 {
+                if let Some(x) = self.blocks.get_mut(p) {
+                    x.task = pt.0;
+                    x.task_s = pt.1;
+                    x.task_e = pt.2;
+                    x.no_refs = true;
+                }
+            }
         }
     }
 
@@ -764,12 +940,21 @@ impl<'a> P<'a> {
 
     /// The text of a paragraph, its lines joined by their line ends, and where each line starts in the text.
     fn gather(&self, b: usize) -> (Vec<u8>, Vec<(usize, usize)>) {
+        let lines = match self.blocks.get(b) {
+            Some(x) => x.lines.clone(),
+            None => Vec::new(),
+        };
+        self.join(lines.as_slice())
+    }
+
+    /// Lines joined by their line ends, and where each line starts in the text.
+    fn join(&self, lines: &[Line]) -> (Vec<u8>, Vec<(usize, usize)>) {
         let mut content = Vec::new();
         let mut map = Vec::new();
-        if let Some(x) = self.blocks.get(b) {
+        {
             let mut before: usize = 0;
             let mut first = true;
-            for l in x.lines.as_slice() {
+            for l in lines {
                 if !first {
                     // the line end of the line before, as in the text
                     if at(self.t, before) == b'\r' {
@@ -804,8 +989,13 @@ impl<'a> P<'a> {
         let (content, map) = self.gather(b);
         let c = content.as_slice();
         let mut pos: usize = 0;
+        let no_refs = match self.blocks.get(b) {
+            Some(x) => x.no_refs,
+            None => false,
+        };
+        let steps = if no_refs { 0 } else { c.len() + 1 };
         // each definition takes at least one byte
-        for _ in 0..c.len() + 1 {
+        for _ in 0..steps {
             let q = scan::skip_space_tab(c, pos, c.len());
             let r = scan_refdef(c, q);
             if r.end <= pos {
@@ -822,6 +1012,13 @@ impl<'a> P<'a> {
             }
         }
         if let Some(x) = self.blocks.get_mut(b) {
+            let mut starts = Vec::new();
+            for &n in x.lazy.as_slice() {
+                if let Some(&(o, _)) = map.get(n) {
+                    starts.push(o);
+                }
+            }
+            x.lazy = starts;
             x.content = content;
             x.map = map;
             x.skip = pos;
@@ -896,7 +1093,7 @@ impl<'a> P<'a> {
             } else if let Some(x) = self.blocks.get_mut(b) {
                 x.tight = tight;
             }
-        } else if k == ITEM || k == QUOTE {
+        } else if k == ITEM || k == QUOTE || k == FOOT {
             if self.children_len(b) > 0 {
                 let e = self.end_of(self.last_child(b));
                 if e > self.end_of(b) {
@@ -915,7 +1112,7 @@ impl<'a> P<'a> {
                 return true;
             }
             let k = self.kind(cur);
-            if (k == LIST || k == ITEM) && self.children_len(cur) > 0 {
+            if (k == LIST || k == ITEM || k == FOOT) && self.children_len(cur) > 0 {
                 cur = self.last_child(cur);
             } else {
                 return false;
@@ -925,9 +1122,401 @@ impl<'a> P<'a> {
     }
 }
 
+impl<'a> P<'a> {
+    /// Whether the line `t[s..e]` continues the open block quotes, list items and footnote definitions, and where its
+    /// text then starts.
+    fn next_line_continues(&mut self, s: usize, e: usize) -> (bool, usize) {
+        let save = (self.line_end, self.pos, self.col, self.partial, self.fns, self.fns_col, self.indent, self.blank);
+        self.line_end = e;
+        self.pos = s;
+        self.col = 0;
+        self.partial = false;
+        let mut ok = true;
+        for k in 1..self.open.len() {
+            if !ok {
+                break;
+            }
+            let b = id_at(self.open.as_slice(), k);
+            self.find_nonspace();
+            let kind = self.kind(b);
+            ok = if kind == QUOTE {
+                self.continue_quote()
+            } else if kind == ITEM {
+                let need = match self.blocks.get(b) {
+                    Some(x) => add(x.marker_offset, x.padding),
+                    None => 0,
+                };
+                if self.indent >= need {
+                    self.advance(need, true);
+                    true
+                } else {
+                    self.blank
+                }
+            } else if kind == FOOT {
+                if self.indent >= 4 {
+                    self.advance(4, true);
+                    true
+                } else {
+                    self.blank
+                }
+            } else {
+                true
+            };
+        }
+        let at_pos = self.pos;
+        self.line_end = save.0;
+        self.pos = save.1;
+        self.col = save.2;
+        self.partial = save.3;
+        self.fns = save.4;
+        self.fns_col = save.5;
+        self.indent = save.6;
+        self.blank = save.7;
+        (ok, at_pos)
+    }
+
+    /// With tables: whether the line, from its first character that is not a space, starts a table that ends the
+    /// paragraph before it: it starts with `|`, and the next line is a delimiter row with as many columns.
+    fn table_interrupts(&mut self) -> bool {
+        let t = self.t;
+        let i = self.fns;
+        let e = self.line_end;
+        if self.indent >= 4 || i >= e || at(t, i) != b'|' || e >= t.len() {
+            return false;
+        }
+        let mut pipes: usize = 0;
+        let mut last: usize = 0;
+        for k in i..e {
+            if at(t, k) == b'|' && !(k > 0 && at(t, k - 1) == b'\\') {
+                pipes = add(pipes, 1);
+                last = k;
+            }
+        }
+        let r = skip_ws(t, add(last, 1), e);
+        let cols = if r >= e { sub(pipes, 1) } else { pipes };
+        let mut ns = add(e, 1);
+        if at(t, e) == b'\r' && at(t, add(e, 1)) == b'\n' {
+            ns = add(ns, 1);
+        }
+        let mut ne = t.len();
+        for j in ns..t.len() {
+            if is_eol(at(t, j)) {
+                ne = j;
+                break;
+            }
+        }
+        let (ok, q) = self.next_line_continues(ns, ne);
+        if !ok {
+            return false;
+        }
+        match scan::table_head(t, q, ne) {
+            Some(a) => a.len() == cols,
+            None => false,
+        }
+    }
+
+    /// A task list's box after the list marker of the item `item`: whether there is one. With text after it, that
+    /// text starts a paragraph, at the new position; else the line is done.
+    fn task_marker(&mut self, item: usize) -> bool {
+        let t = self.t;
+        let le = self.line_end;
+        if skip_ws(t, self.pos, le) >= le {
+            return false;
+        }
+        let after = self.pos;
+        let mut q = self.pos;
+        let mut col = self.col;
+        let mut budget: usize = 3;
+        if self.partial {
+            let w = to_tab(col);
+            q = add(q, 1);
+            col = add(col, w);
+            budget = sub(budget, w);
+        }
+        for j in q..le {
+            if budget == 0 {
+                break;
+            }
+            let c = at(t, j);
+            if c == b' ' {
+                col = add(col, 1);
+                budget -= 1;
+            } else if c == b'\t' {
+                let w = to_tab(col);
+                col = add(col, w);
+                budget = sub(budget, w);
+            } else {
+                break;
+            }
+            q = j + 1;
+        }
+        if !(q < le && at(t, q) == b'[') {
+            return false;
+        }
+        let c = at(t, add(q, 1));
+        let checked: u8 = if add(q, 1) < t.len() && is_ws_no_nl(c) {
+            1
+        } else if c == b'x' || c == b'X' {
+            2
+        } else {
+            return false;
+        };
+        if !(add(q, 3) < t.len() && at(t, add(q, 2)) == b']' && is_ascii_ws(at(t, add(q, 3)))) {
+            return false;
+        }
+        let e = add(q, 3);
+        if skip_ws(t, e, le) >= le {
+            if let Some(x) = self.blocks.get_mut(item) {
+                x.task = checked;
+                x.task_s = after;
+                x.task_e = e;
+            }
+            self.pos = le;
+            self.partial = false;
+            return true;
+        }
+        self.pos = scan::skip_space_tab(t, e, le);
+        self.partial = false;
+        self.pending_task = (checked, after, e);
+        true
+    }
+
+    /// Where the cell that starts at `i` ends: at the next `|` that splits the line, or at `e`.
+    fn cell_end(&self, i: usize, e: usize) -> usize {
+        let t = self.t;
+        let mut skip = i;
+        for j in i..e {
+            if j < skip {
+                continue;
+            }
+            let c = at(t, j);
+            if c == b'\\' && j + 1 < e && is_ascii_punct(at(t, j + 1)) {
+                if at(t, j + 1) == b'\\' && add(j, 2) < e && at(t, add(j, 2)) == b'|' {
+                    skip = add(j, 3);
+                } else {
+                    skip = add(j, 2);
+                }
+            } else if c == b'|' && !(j > 0 && at(t, j - 1) == b'\\') {
+                return j;
+            } else {
+                skip = j + 1;
+            }
+        }
+        e
+    }
+
+    /// The cells of a row of `n` columns in `t[s..e]`: as many as there are columns, the ones missing empty.
+    fn row(&self, s: usize, e: usize, n: usize) -> Row {
+        let t = self.t;
+        let mut cells = Vec::new();
+        let mut ix = s;
+        // each step takes a byte, or the next one does
+        for _ in 0..add(sub(e, s).saturating_mul(2), 2) {
+            if ix < e && at(t, ix) == b'|' {
+                ix = add(ix, 1);
+            }
+            let start = ix;
+            ix = skip_ws(t, ix, e);
+            if ix >= e {
+                break;
+            }
+            let ce = self.cell_end(ix, e);
+            if cells.len() < n {
+                cells.push((start, ce, ix, ce));
+            }
+            ix = ce;
+        }
+        for _ in cells.len()..n {
+            cells.push((e, e, e, e));
+        }
+        Row { start: s, end: e, cells }
+    }
+
+    /// How many cells of at most `n` the row `t[s..e]` has, before the empty ones are added, as `row` reads them.
+    fn cell_count(&self, s: usize, e: usize, n: usize) -> usize {
+        let t = self.t;
+        let mut count: usize = 0;
+        let mut ix = s;
+        // each step takes a byte, or the next one does
+        for _ in 0..add(sub(e, s).saturating_mul(2), 2) {
+            if ix < e && at(t, ix) == b'|' {
+                ix = add(ix, 1);
+            }
+            ix = skip_ws(t, ix, e);
+            if ix >= e {
+                break;
+            }
+            let ce = self.cell_end(ix, e);
+            if count < n {
+                count = add(count, 1);
+            }
+            ix = ce;
+        }
+        count
+    }
+
+    /// Whether the line, as a row of table `b`, would take the empty cells added to the table past `MAX_FILLED`.
+    fn overfills(&self, b: usize) -> bool {
+        let (n, filled) = match self.blocks.get(b) {
+            Some(x) => (x.aligns.len(), x.filled),
+            None => return false,
+        };
+        let missing = sub(n, self.cell_count(self.fns, self.line_end, n));
+        add(filled, missing) > MAX_FILLED
+    }
+
+    /// Whether a row has no cell: only a `|` and spaces.
+    fn empty_row(&self, i: usize) -> bool {
+        let mut k = i;
+        if k < self.line_end && at(self.t, k) == b'|' {
+            k = add(k, 1);
+        }
+        skip_ws(self.t, k, self.line_end) >= self.line_end
+    }
+
+    /// Whether a line, from its first character that is not a space, ends a table.
+    fn ends_table(&self, i: usize) -> bool {
+        let t = self.t;
+        let e = self.line_end;
+        if i >= e {
+            return true;
+        }
+        if scan::thematic_break(t, i, e) || scan::atx_start(t, i, e) > 0 || scan::open_fence(t, i, e) > 0 {
+            return true;
+        }
+        if at(t, i) == b'>' {
+            return true;
+        }
+        if scan::list_marker(t, i, e, false).len > 0 {
+            return true;
+        }
+        if at(t, i) == b'<' && scan::html_block_start(t, i, e) > 0 {
+            return true;
+        }
+        self.opts & FOOTNOTES != 0 && self.foot_start(i).0 > 0
+    }
+
+    /// `[^label]:` at `i`: where it ends, after the `:` (0 if it isn't there), the label's key and its name.
+    fn foot_start(&self, i: usize) -> (usize, Vec<u8>, Vec<u8>) {
+        let t = self.t;
+        if !(add(i, 1) < self.line_end && at(t, i) == b'[' && at(t, add(i, 1)) == b'^') {
+            return (0, Vec::new(), Vec::new());
+        }
+        let (end, key, name) = foot_label(t, add(i, 2));
+        if end == 0 || !(end < self.line_end && at(t, end) == b':') {
+            return (0, Vec::new(), Vec::new());
+        }
+        (add(end, 1), key, name)
+    }
+
+    /// When the last line of the paragraph `p` is all that is left of it after its definitions, and this line is a
+    /// delimiter row with as many columns as that line: makes the paragraph a table, with that line as its head.
+    fn table_start(&mut self, p: usize) -> bool {
+        let t = self.t;
+        let (n, no_refs, l, first, stop) = match self.blocks.get(p) {
+            Some(x) => match (x.lines.get(x.lines.len().saturating_sub(1)), x.lines.get(0)) {
+                (Some(l), Some(f)) => (x.lines.len(), x.no_refs, *l, *f, x.refs_stop),
+                _ => return false,
+            },
+            None => return false,
+        };
+        let k = sub(n, 1);
+        // A backslash at the end of the line is a line break.
+        let mut bs: usize = 0;
+        for _ in l.start..l.end {
+            if l.end > add(l.start, bs) && at(t, sub(sub(l.end, 1), bs)) == b'\\' {
+                bs = add(bs, 1);
+            } else {
+                break;
+            }
+        }
+        if bs % 2 == 1 {
+            return false;
+        }
+        let mut pipes: usize = 0;
+        let mut last: usize = 0;
+        let mut j = l.start;
+        // each cell takes at least its `|`
+        for _ in l.start..l.end {
+            let c = self.cell_end(j, l.end);
+            if c >= l.end {
+                break;
+            }
+            pipes = add(pipes, 1);
+            last = c;
+            j = add(c, 1);
+        }
+        if pipes == 0 {
+            return false;
+        }
+        let f = skip_ws(t, l.start, l.end);
+        if f < l.end && at(t, f) == b'|' {
+            pipes -= 1;
+        }
+        let r = skip_ws(t, add(last, 1), l.end);
+        let cols = if r >= l.end { pipes } else { add(pipes, 1) };
+        let aligns = match scan::table_head(t, self.pos, self.line_end) {
+            Some(a) => a,
+            None => return false,
+        };
+        if aligns.len() != cols {
+            return false;
+        }
+        // The lines before it must all be link reference definitions, read with this line too, as the crate reads
+        // them before the paragraph, and the line itself must not be one. A definition starts with `[`: if the first
+        // line doesn't, there are none.
+        let q = skip_ws(t, first.start, first.end);
+        let bracket = q < first.end && at(t, q) == b'[';
+        if !no_refs && !bracket && k > 0 {
+            return false;
+        }
+        if !no_refs && bracket && stop {
+            return false;
+        }
+        if !no_refs && bracket {
+            let mut all = match self.blocks.get(p) {
+                Some(x) => x.lines.clone(),
+                None => return false,
+            };
+            all.push(Line { spaces: 0, start: self.pos, end: self.line_end, eol: self.line_end < t.len() });
+            let (content, map) = self.join(all.as_slice());
+            let skip = refs_end(content.as_slice());
+            let ls = match map.get(k) {
+                Some(m) => m.0,
+                None => 0,
+            };
+            if skip > ls {
+                return false;
+            }
+            for q in skip..ls {
+                if !is_ascii_ws(at(content.as_slice(), q)) {
+                    // the definitions stop here; if none can start here whatever comes, they stop for good
+                    if never_def(content.as_slice(), skip) {
+                        if let Some(x) = self.blocks.get_mut(p) {
+                            x.refs_stop = true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        let row = self.row(f, l.end, cols);
+        let le = self.line_end;
+        if let Some(b) = self.blocks.get_mut(p) {
+            b.kind = TABLE;
+            b.aligns = aligns;
+            b.rows.push(row);
+            b.start = f;
+            b.end = le;
+            b.task = 0;
+        }
+        true
+    }
+}
+
 fn can_contain(parent: u8, child: u8) -> bool {
     if parent == LIST {
         return child == ITEM;
     }
-    (parent == ROOT || parent == QUOTE || parent == ITEM) && child != ITEM
+    (parent == ROOT || parent == QUOTE || parent == ITEM || parent == FOOT) && child != ITEM
 }

@@ -4,7 +4,7 @@
 //! The second pass over the text of a paragraph or a heading: code spans, links, emphasis, raw HTML.
 
 use crate::punct::{is_punct, is_ws};
-use crate::refs::{Refs, dest, label};
+use crate::refs::{Refs, dest, foot_label, label};
 use crate::scan;
 use crate::util::{
     NONE, add, at, decode, decode_before, find, is_alnum, is_alpha, is_ascii_punct, is_space_tab, is_ws_no_nl,
@@ -19,6 +19,8 @@ pub const HARD: u8 = 4;
 pub const DELIM: u8 = 5;
 pub const LSTART: u8 = 6;
 pub const LEND: u8 = 7;
+/// A reference to a footnote; its text is the name.
+pub const FOOTREF: u8 = 8;
 
 pub const INLINE: u8 = 0;
 pub const REFERENCE: u8 = 1;
@@ -94,6 +96,11 @@ struct Bracket {
 #[derive(Drop)]
 struct P<'a> {
     c: &'a [u8],
+    /// Where the lazy lines start whose first container that didn't continue is a list item or a footnote
+    /// definition. The crate cuts a code span from the text and, after each line end, scans the containers over
+    /// what is left of the span; such a container takes the spaces when nothing but spaces is left before the
+    /// closing backticks, since the end of the span counts as the end of the line.
+    lazy: &'a [usize],
     refs: &'a Refs,
     items: Vec<Item>,
     delims: Vec<Delim>,
@@ -101,12 +108,37 @@ struct P<'a> {
     tail: usize,
     brackets: Vec<Bracket>,
     no_ref_at: usize,
+    /// Whether `~` makes strikethrough, and whether `[^name]` refers to a footnote.
+    strike: bool,
+    foot: bool,
+    /// The runs of `~` before this one can't open: the crate keeps one bound for all of them.
+    tilde_floor: usize,
+    /// For the closes of a comment, a processing instruction, a declaration and a CDATA section (`-->`, `?>`, `>`,
+    /// `]`): the last search, from where and what it found (`NONE` if nothing up to the end). A search from a
+    /// position between the two finds the same, so n openers that are never closed take one search, not n.
+    seen: [(usize, usize); 4],
+    /// For each length of a run of backticks, where the runs of that length start, read once from the whole text on
+    /// the first backtick (`runs_read`), and how many of them are before the code span looked at last. A code span
+    /// ends at the first run of its length after it, so this finds it without a search to the end.
+    by_len: Vec<Vec<usize>>,
+    passed: Vec<usize>,
+    runs_read: bool,
 }
 
-/// The items of `c[start..]`. With `heading`, a last run of plain text that is only white space is left out.
-pub fn parse(c: &[u8], start: usize, refs: &Refs, heading: bool) -> Vec<Item> {
+/// The items of `c[start..]`. With `heading`, a last run of plain text that is only white space is left out. With
+/// `strike`, runs of one or two `~` are strikethrough; with `foot`, `[^name]` refers to a footnote.
+pub fn parse(
+    c: &[u8],
+    start: usize,
+    refs: &Refs,
+    heading: bool,
+    lazy: &[usize],
+    strike: bool,
+    foot: bool,
+) -> Vec<Item> {
     let mut p = P {
         c,
+        lazy,
         refs,
         items: Vec::new(),
         delims: Vec::new(),
@@ -114,6 +146,13 @@ pub fn parse(c: &[u8], start: usize, refs: &Refs, heading: bool) -> Vec<Item> {
         tail: NONE,
         brackets: Vec::new(),
         no_ref_at: NONE,
+        strike,
+        foot,
+        tilde_floor: 0,
+        seen: [(NONE, NONE); 4],
+        by_len: Vec::new(),
+        passed: Vec::new(),
+        runs_read: false,
     };
     let e = c.len();
     let mut i = start;
@@ -189,7 +228,7 @@ pub fn parse(c: &[u8], start: usize, refs: &Refs, heading: bool) -> Vec<Item> {
             p.text(plain, i);
             i = p.code_span(i);
             plain = i;
-        } else if b == b'*' || b == b'_' {
+        } else if b == b'*' || b == b'_' || (b == b'~' && p.strike) {
             p.text(plain, i);
             i = p.delim_run(i);
             plain = i;
@@ -282,7 +321,24 @@ pub fn parse(c: &[u8], start: usize, refs: &Refs, heading: bool) -> Vec<Item> {
             }
         }
     }
-    let P { c: _, refs: _, items, delims: _, head: _, tail: _, brackets: _, no_ref_at: _ } = p;
+    let P {
+        c: _,
+        lazy: _,
+        refs: _,
+        items,
+        delims: _,
+        head: _,
+        tail: _,
+        brackets: _,
+        no_ref_at: _,
+        strike: _,
+        foot: _,
+        tilde_floor: _,
+        seen: _,
+        by_len: _,
+        passed: _,
+        runs_read: _,
+    } = p;
     items
 }
 
@@ -295,13 +351,80 @@ impl<'a> P<'a> {
         }
     }
 
+    /// Whether only spaces and tabs come from `k` to `x`.
+    fn spaces_to_close(&self, k: usize, x: usize) -> bool {
+        for q in k..x {
+            let y = at(self.c, q);
+            if y != b' ' && y != b'\t' {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where the first run of exactly `n` backticks at `from` or after it starts, or `NONE`. `from` is after a run,
+    /// and grows from one call to the next.
+    fn next_run(&mut self, n: usize, from: usize) -> usize {
+        let c = self.c;
+        let e = c.len();
+        if !self.runs_read {
+            self.runs_read = true;
+            let mut j: usize = 0;
+            for x in 0..e {
+                if x < j {
+                    continue;
+                }
+                if at(c, x) == b'`' {
+                    let r = scan::skip_byte(c, x, e, b'`');
+                    let m = sub(r, x);
+                    for _ in self.by_len.len()..add(m, 1) {
+                        self.by_len.push(Vec::new());
+                        self.passed.push(0);
+                    }
+                    if let Some(v) = self.by_len.get_mut(m) {
+                        v.push(x);
+                    }
+                    j = r;
+                } else {
+                    j = x + 1;
+                }
+            }
+        }
+        let mut p = match self.passed.get(n) {
+            Some(&p) => p,
+            None => return NONE,
+        };
+        let mut found = NONE;
+        if let Some(v) = self.by_len.get(n) {
+            for _ in p..v.len() {
+                match v.get(p) {
+                    Some(&x) => {
+                        if x < from {
+                            p = add(p, 1);
+                        } else {
+                            found = x;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        if let Some(q) = self.passed.get_mut(n) {
+            *q = p;
+        }
+        found
+    }
+
     fn code_span(&mut self, i: usize) -> usize {
         let c = self.c;
         let e = c.len();
         let open_end = scan::skip_byte(c, i, e, b'`');
         let n = sub(open_end, i);
-        let mut j = open_end;
-        for x in open_end..e {
+        let close = self.next_run(n, open_end);
+        let from = if close == NONE { e } else { close };
+        let mut j = from;
+        for x in from..e {
             if x < j {
                 continue;
             }
@@ -311,7 +434,29 @@ impl<'a> P<'a> {
                 if m == n {
                     // the code span
                     let mut t = Vec::new();
+                    // `lazy` is in order: walk along it, to the first lazy line at the position or after it
+                    let lazy = self.lazy;
+                    let mut li: usize = 0;
                     for k in open_end..x {
+                        for _ in 0..lazy.len() {
+                            match lazy.get(li) {
+                                Some(&s) => {
+                                    if s < k {
+                                        li = add(li, 1);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        let starts = match lazy.get(li) {
+                            Some(&s) => s == k,
+                            None => false,
+                        };
+                        if starts && self.spaces_to_close(k, x) {
+                            break;
+                        }
                         let y = at(c, k);
                         if y == b'\r' || y == b'\n' {
                             t.push(b' ');
@@ -357,6 +502,10 @@ impl<'a> P<'a> {
             false
         } else if ch == b'*' && !is_punct(next) {
             true
+        } else if ch == b'~' && n > 1 {
+            true
+        } else if ch == b'~' && prev == 0x7E && !is_punct(next) {
+            true
         } else {
             is_ws(prev) || is_punct(prev)
         };
@@ -364,18 +513,24 @@ impl<'a> P<'a> {
             false
         } else if ch == b'*' && !is_punct(prev) {
             true
+        } else if ch == b'~' && n > 1 && !is_punct(prev) {
+            true
+        } else if ch == b'~' && prev == 0x7E {
+            true
         } else {
             is_ws(next) || is_punct(next)
         };
+        // A run of three or more `~` is text.
+        let valid = ch != b'~' || n <= 2;
         let mut t = Vec::new();
         push_slice(&mut t, c, i, end);
         let mut it = item(DELIM, t, i, end);
         it.ch = ch;
         it.remaining = n;
-        it.image = can_open || can_close;
+        it.image = (can_open || can_close) && valid;
         let idx = self.items.len();
         self.items.push(it);
-        if can_open || can_close {
+        if (can_open || can_close) && valid {
             let d = self.delims.len();
             let tail = self.tail;
             self.delims.push(Delim { item: idx, ch, can_open, can_close, orig: n, prev: tail, next: NONE });
@@ -437,12 +592,23 @@ impl<'a> P<'a> {
             add(i, 1)
         };
         let mut key: Option<Vec<u8>> = None;
+        let mut found = false;
         let mut end = after;
         let mut ltype = SHORTCUT;
-        if add(after, 1) < c.len() && at(c, after) == b'[' && at(c, add(after, 1)) == b']' {
+        // With footnotes, `[^name]` after it is no reference: the brackets may be a shortcut.
+        let foot_after = self.foot
+            && add(after, 1) < c.len()
+            && at(c, after) == b'['
+            && at(c, add(after, 1)) == b'^'
+            && at(c, add(after, 2)) != b']'
+            && foot_label(c, add(after, 2)).0 != 0;
+        if foot_after {
+            found = could_be_ref;
+        } else if add(after, 1) < c.len() && at(c, after) == b'[' && at(c, add(after, 1)) == b']' {
             if could_be_ref {
                 key = self.own_label(&top, i);
                 if key.is_some() {
+                    found = true;
                     end = add(after, 2);
                     ltype = COLLAPSED;
                 }
@@ -452,13 +618,35 @@ impl<'a> P<'a> {
             if l.end != 0 {
                 self.no_ref_at = l.end - 1;
                 key = Some(l.key);
+                found = true;
                 end = l.end;
                 ltype = REFERENCE;
             } else if could_be_ref {
                 key = self.own_label(&top, i);
+                found = key.is_some();
             }
         } else if could_be_ref {
             key = self.own_label(&top, i);
+            found = key.is_some();
+        }
+        // `[^name]` of a footnote that is defined refers to it; of one that isn't, it is no link.
+        if found && ltype != REFERENCE && self.foot && top.start < c.len() && at(c, top.start) == b'^'
+            && at(c, add(top.start, 1)) != b']'
+        {
+            let (fe, fkey, fname) = foot_label(c, add(top.start, 1));
+            if fe != 0 && fe == add(i, 1) {
+                if self.refs.has_foot(fkey.as_slice()) {
+                    self.footnote_ref(&top, i, fname);
+                    return add(i, 1);
+                }
+                found = false;
+            }
+        }
+        if found && key.is_none() {
+            key = self.own_label(&top, i);
+        }
+        if !found {
+            key = None;
         }
         if let Some(k) = key {
             let found = match self.refs.defs.get(self.refs.get(k.as_slice())) {
@@ -475,6 +663,34 @@ impl<'a> P<'a> {
         }
         self.items.push(item(TEXT, one(b']'), i, add(i, 1)));
         add(i, 1)
+    }
+
+    /// A reference to a footnote: the brackets and the text between them become one item.
+    fn footnote_ref(&mut self, top: &Bracket, i: usize, name: Vec<u8>) {
+        let o = top.item;
+        let mut s = match self.items.get(o) {
+            Some(x) => x.s,
+            None => 0,
+        };
+        for _ in 0..self.delims.len() {
+            let t = self.tail;
+            if t == NONE || self.delim(t).item <= o {
+                break;
+            }
+            self.unlink(t);
+        }
+        self.items.truncate(add(o, 1));
+        if top.image {
+            if let Some(x) = self.items.get_mut(o) {
+                x.text = one(b'!');
+                x.e = add(s, 1);
+            }
+            s = add(s, 1);
+            self.items.push(item(FOOTREF, name, s, add(i, 1)));
+        } else if let Some(x) = self.items.get_mut(o) {
+            *x = item(FOOTREF, name, s, add(i, 1));
+        }
+        self.brackets.truncate(0);
     }
 
     fn make_link(&mut self, top: &Bracket, end: usize, ltype: u8, dest: Vec<u8>, title: Vec<u8>) {
@@ -545,7 +761,7 @@ impl<'a> P<'a> {
         }
         let mut n = scan::html_tag(c, i, e, true);
         if n == 0 {
-            n = html_other(c, i);
+            n = self.html_other(i);
         }
         if n > 0 {
             let mut t = Vec::new();
@@ -555,6 +771,43 @@ impl<'a> P<'a> {
         }
         self.items.push(item(TEXT, one(b'<'), i, add(i, 1)));
         add(i, 1)
+    }
+
+    /// A comment, a processing instruction, a declaration or a CDATA section at `i` (at `<`): its length, or 0.
+    fn html_other(&mut self, i: usize) -> usize {
+        let c = self.c;
+        let e = c.len();
+        if at(c, add(i, 1)) == b'!' {
+            let k = add(i, 2);
+            let b = at(c, k);
+            if b == b'-' && add(k, 1) < e && at(c, add(k, 1)) == b'-' {
+                let (f, m) = find_from(c, k, b"-->", self.seen[0]);
+                self.seen[0] = m;
+                return if f == NONE { 0 } else { sub(add(f, 3), i) };
+            }
+            if starts(c, k, b"[CDATA[") {
+                let (f, m) = find_from(c, add(k, 7), b"]", self.seen[3]);
+                self.seen[3] = m;
+                let j = if f == NONE { e } else { f };
+                let close = scan::skip_byte(c, j, e, b']');
+                if close == j || close >= e || at(c, close) != b'>' {
+                    return 0;
+                }
+                return sub(close + 1, i);
+            }
+            if k < e && is_alpha(b) {
+                let (f, m) = find_from(c, k, b">", self.seen[2]);
+                self.seen[2] = m;
+                return if f == NONE { 0 } else { sub(add(f, 1), i) };
+            }
+            return 0;
+        }
+        if add(i, 1) < e && at(c, add(i, 1)) == b'?' {
+            let (f, m) = find_from(c, add(i, 2), b"?>", self.seen[1]);
+            self.seen[1] = m;
+            return if f == NONE { 0 } else { sub(add(f, 2), i) };
+        }
+        0
     }
 
     fn autolink(&mut self, s: usize, e: usize, t: Vec<u8>, ltype: u8) {
@@ -601,6 +854,11 @@ impl<'a> P<'a> {
     }
 
     fn process_emphasis(&mut self, bottom: usize) {
+        // The text of a link has its own bound for `~`, as the crate reads it apart.
+        let saved_floor = self.tilde_floor;
+        if bottom != NONE {
+            self.tilde_floor = 0;
+        }
         let mut ob = [bottom; 12];
         let mut closer = if bottom == NONE { self.head } else { self.delim(bottom).next };
         // each step moves the closer on, or takes from the run that it is
@@ -615,7 +873,12 @@ impl<'a> P<'a> {
                 continue;
             }
             let ch = cd.ch;
-            let slot = (if ch == b'*' { 0 } else { 6 }) + (if cd.can_open { 3 } else { 0 }) + cd.orig % 3;
+            // `~` keeps no bound by run length: its slot is past the others
+            let slot = if ch == b'~' {
+                12
+            } else {
+                (if ch == b'*' { 0 } else { 6 }) + (if cd.can_open { 3 } else { 0 }) + cd.orig % 3
+            };
             let floor = if slot < 12 { ob[slot] } else { NONE };
             let mut opener = cd.prev;
             let mut found = false;
@@ -623,8 +886,16 @@ impl<'a> P<'a> {
                 if opener == NONE || opener == bottom || opener == floor {
                     break;
                 }
+                if ch == b'~' && opener < self.tilde_floor {
+                    break;
+                }
                 let od = self.delim(opener);
-                if od.can_open && od.ch == ch {
+                if od.can_open && od.ch == ch && ch == b'~' {
+                    if od.orig == cd.orig {
+                        found = true;
+                        break;
+                    }
+                } else if od.can_open && od.ch == ch {
                     let odd = (cd.can_open || od.can_close) && cd.orig % 3 != 0 && add(od.orig, cd.orig) % 3 == 0;
                     if !odd {
                         found = true;
@@ -638,16 +909,24 @@ impl<'a> P<'a> {
                 let od = self.delim(o);
                 let oi = od.item;
                 let ci = cd.item;
-                let use_n: usize = if self.remaining(oi) >= 2 && self.remaining(ci) >= 2 { 2 } else { 1 };
+                // a run of `~` closes with all of itself, which is at most two
+                let use_n: usize = if ch == b'~' {
+                    if self.remaining(ci) < 2 { self.remaining(ci) } else { 2 }
+                } else if self.remaining(oi) >= 2 && self.remaining(ci) >= 2 {
+                    2
+                } else {
+                    1
+                };
+                let n8: u8 = if use_n >= 2 { 2 } else if use_n == 1 { 1 } else { 0 };
                 let mut end: usize = 0;
                 if let Some(x) = self.items.get_mut(ci) {
                     x.remaining = sub(x.remaining, use_n);
                     end = add(x.s, use_n);
-                    x.closes.push(use_n as u8);
+                    x.closes.push(n8);
                 }
                 if let Some(x) = self.items.get_mut(oi) {
                     x.remaining = sub(x.remaining, use_n);
-                    x.opens.push((use_n as u8, end));
+                    x.opens.push((n8, end));
                 }
                 // the runs between them are text
                 let mut m = od.next;
@@ -671,6 +950,9 @@ impl<'a> P<'a> {
                 if slot < 12 {
                     ob[slot] = cd.prev;
                 }
+                if ch == b'~' {
+                    self.tilde_floor = cl;
+                }
                 let nx = cd.next;
                 if !cd.can_open {
                     self.unlink(cl);
@@ -678,6 +960,7 @@ impl<'a> P<'a> {
                 closer = nx;
             }
         }
+        self.tilde_floor = saved_floor;
         // the runs above the bottom are done
         if bottom == NONE {
             self.head = NONE;
@@ -849,39 +1132,11 @@ fn scan_email(c: &[u8], i: usize) -> usize {
     k
 }
 
-/// A comment, a processing instruction, a declaration or a CDATA section at `i` (at `<`): its length, or 0.
-fn html_other(c: &[u8], i: usize) -> usize {
-    let e = c.len();
-    if at(c, add(i, 1)) == b'!' {
-        let k = add(i, 2);
-        let b = at(c, k);
-        if b == b'-' && add(k, 1) < e && at(c, add(k, 1)) == b'-' {
-            let f = find(c, k, e, b"-->");
-            return if f == NONE { 0 } else { sub(add(f, 3), i) };
-        }
-        if starts(c, k, b"[CDATA[") {
-            let mut j = e;
-            for x in add(k, 7)..e {
-                if at(c, x) == b']' {
-                    j = x;
-                    break;
-                }
-            }
-            let close = scan::skip_byte(c, j, e, b']');
-            if close == j || close >= e || at(c, close) != b'>' {
-                return 0;
-            }
-            return sub(close + 1, i);
-        }
-        if k < e && is_alpha(b) {
-            let f = find(c, k, e, b">");
-            return if f == NONE { 0 } else { sub(add(f, 1), i) };
-        }
-        return 0;
+/// Where `word` is first in `c` from `x` on, or `NONE`, with `seen` the last such search, which it updates.
+fn find_from(c: &[u8], x: usize, word: &[u8], seen: (usize, usize)) -> (usize, (usize, usize)) {
+    if seen.0 != NONE && seen.0 <= x && (seen.1 == NONE || x <= seen.1) {
+        return (seen.1, seen);
     }
-    if add(i, 1) < e && at(c, add(i, 1)) == b'?' {
-        let f = find(c, add(i, 2), e, b"?>");
-        return if f == NONE { 0 } else { sub(add(f, 2), i) };
-    }
-    0
+    let f = find(c, x, c.len(), word);
+    (f, (x, f))
 }

@@ -1,0 +1,35 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The rows of tables, for a reader of the events one at a time: what holds of the whole list holds of each part of it
+-- read so far.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.pulldown_cmark.specs use RowsFull, cells_run, cells_step
+from Rattle.pulldown_cmark.types use events-Event
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- The check of a list goes on from where the check of its first part ends.
+pub cells_run_append : (o : Option (ℕ × ℕ × Bool)) (xs ys : List events-Event)
+    → cells_run o (xs ++ ys) ≡ cells_run (cells_run o xs) ys
+cells_run_append None [] _ = refl
+cells_run_append None (_ ∷ _) _ = refl
+cells_run_append (Some _) [] _ = refl
+cells_run_append (Some st) (x ∷ xs) ys = cells_run_append (cells_step st x) xs ys
+
+-- A failed check stays failed.
+pub cells_run_none : (ys : List events-Event) → cells_run None ys ≡ None
+cells_run_none [] = refl
+cells_run_none (_ ∷ _) = refl
+
+-- Every first part of a list whose rows are full passes the check too: no row read so far has more cells than its
+-- table has columns, and every row that has ended has as many.
+pub rows_prefix : (xs ys : List events-Event) → RowsFull (xs ++ ys)
+    → (st : ℕ × ℕ × Bool) × (cells_run (Some (0, 0, false)) xs ≡ Some st)
+rows_prefix xs ys full = go (cells_run (Some (0, 0, false)) xs) refl
+  where
+    go : (o : Option (ℕ × ℕ × Bool)) → cells_run (Some (0, 0, false)) xs ≡ o
+        → (st : ℕ × ℕ × Bool) × (cells_run (Some (0, 0, false)) xs ≡ Some st)
+    go None e = absurd (cc only (sym full.1 ∙ cells_run_append (Some (0, 0, false)) xs ys
+        ∙ ap (λ o. cells_run o ys) e ∙ cells_run_none ys))
+    go (Some st) e = (st, e)

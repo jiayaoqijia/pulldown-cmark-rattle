@@ -1,0 +1,90 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers for the writer's footnote numbers.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Numbering ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.pulldown_cmark.crate.needs use
+    html-same-returns-then-len-len-goal, html-same-returns-then-a-b-goal, html-same-loop-i-preserved-goal,
+    html-number-returns-then-same-goal, html-number-returns-then-same-clause-names-goal,
+    html-number-loop-k-preserved-goal, html-number-returns-goal, html-number-returns-clause-names-goal
+from Rattle.pulldown_cmark.crate.proofs.Names use
+    named_at, position_at, position_le, position_next, position_none, same_drop, same_end, same_lengths
+from Rattle.pulldown_cmark.specs.Writer use named, position, same
+from Rattle.core.specs.Text.Str use address_space
+from native.List use get_elem?, lengths, take
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub html-same-returns-then-len-len {𝓁} : html-same-returns-then-len-len-goal {𝓁}
+html-same-returns-then-len-len known =
+    sym (same_lengths _ _ (λ e. known.if-len-len.is (known.len.ensures.value ∙ e ∙ sym known.len-2.ensures.value)))
+
+pub html-same-returns-then-a-b {𝓁} : html-same-returns-then-a-b-goal {𝓁}
+html-same-returns-then-a-b known =
+    let s = known.loop-i.invariant.1
+        ∙ same_drop _ _ known.loop-i.i _ _ known.element-a.is known.element-b.is in
+    grind (s, known.if-a-b.is)
+
+pub html-same-loop-i-preserved {𝓁} : html-same-loop-i-preserved-goal {𝓁}
+html-same-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let k1 : (i + 1) % (address_space known.target) ≡ i + 1 =
+      ap (λ m. (i + 1) % m) known.wide_words.address_space
+      ∙ omega only (known.loop-i-test.is, known.len-3.range, known.wide_words.address_space) in
+    let s = known.loop-i.invariant.1
+        ∙ same_drop _ _ i _ _ known.element-a.is known.element-b.is in
+    rw k1 (known.loop-i.invariant.0, grind (s, known.if-a-b.is))
+
+pub html-number-returns-then-same {𝓁} : html-number-returns-then-same-goal {𝓁}
+html-number-returns-then-same known =
+    let xs = known.args.names.old in
+    let d : known.deref.result.now ≡ xs = known.deref.ensures.value in
+    let got = subst (λ l. get_elem? l known.loop-k.k ≡ Some known.element-value.value) d known.element-value.is in
+    let yes : same known.element-value.value known.args.name.now ≡ true =
+        grind (known.same.ensures.value, known.if-same.is, known.as_bytes.ensures.same, known.as_bytes-2.ensures.same) in
+    let at = position_at xs _ _ _ got yes known.loop-k.invariant.1 in
+    grind (at)
+
+pub html-number-returns-then-same-clause-names {𝓁} : html-number-returns-then-same-clause-names-goal {𝓁}
+html-number-returns-then-same-clause-names known =
+    let xs = known.args.names.old in
+    let d : known.deref.result.now ≡ xs = known.deref.ensures.value in
+    let got = subst (λ l. get_elem? l known.loop-k.k ≡ Some known.element-value.value) d known.element-value.is in
+    let yes : same known.element-value.value known.args.name.now ≡ true =
+        grind (known.same.ensures.value, known.if-same.is, known.as_bytes.ensures.same, known.as_bytes-2.ensures.same) in
+    let at = position_at xs _ _ _ got yes known.loop-k.invariant.1 in
+    let lt : known.loop-k.k < length xs = omega only (known.loop-k-test.is, known.len.ensures.value) in
+    grind (named_at xs _ _ at lt, known.end-names)
+
+pub html-number-loop-k-preserved {𝓁} : html-number-loop-k-preserved-goal {𝓁}
+html-number-loop-k-preserved known =
+    let k = known.loop-k.k in
+    let xs = known.args.names.old in
+    let k1 : (k + 1) % (address_space known.target) ≡ k + 1 =
+      ap (λ m. (k + 1) % m) known.wide_words.address_space
+      ∙ omega only (known.loop-k-test.is, known.len.range, known.wide_words.address_space) in
+    let d : known.deref.result.now ≡ xs = known.deref.ensures.value in
+    let got = subst (λ l. get_elem? l k ≡ Some known.element-value.value) d known.element-value.is in
+    let no : same known.element-value.value known.args.name.now ≡ false =
+        grind (known.same.ensures.value, known.if-same.is, known.as_bytes.ensures.same, known.as_bytes-2.ensures.same) in
+    rw k1 (refl, position_next xs _ _ k got no known.loop-k.invariant.1)
+
+pub html-number-returns {𝓁} : html-number-returns-goal {𝓁}
+html-number-returns known =
+    let xs = known.args.names.old in
+    let none = position_none xs _ known.loop-k.k (omega only (known.loop-k-test.is, known.len.ensures.value))
+        known.loop-k.invariant.1 in
+    grind (none, known.len-2.ensures.value, known.push.ensures.value, lengths)
+
+pub html-number-returns-clause-names {𝓁} : html-number-returns-clause-names-goal {𝓁}
+html-number-returns-clause-names known =
+    let xs = known.args.names.old in
+    let none = position_none xs _ known.loop-k.k (omega only (known.loop-k-test.is, known.len.ensures.value))
+        known.loop-k.invariant.1 in
+    grind (none, known.push.ensures.value, known.push_str.ensures.value, known.new-s.ensures.value, known.end-names)

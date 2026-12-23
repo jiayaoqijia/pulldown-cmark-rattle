@@ -1,0 +1,83 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Facts for the writer's footnote numbers: comparing two texts, and finding a name among those that have numbers.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≤◌
+from Rattle.pulldown_cmark.specs.Writer use named, position, same
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, take_next
+from native.List use drop, drop-length, get_elem?, take, take-append-drop, take_of_length-le
+from native.List use length-take_of_le, lengths
+from Rattle.pulldown_cmark.crate.proofs.Events use some_below
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Texts of different lengths are not the same.
+pub same_lengths : (a b : List ℕ) → (length a ≡ length b → ⊥) → same a b ≡ false
+same_lengths [] [] h = absurd (h refl)
+same_lengths [] (_ ∷ _) _ = refl
+same_lengths (_ ∷ _) [] _ = refl
+same_lengths (x ∷ a) (y ∷ b) h = grind (same_lengths a b (λ e. h (ap suc e)))
+
+-- A text is the same as itself.
+pub same_refl : (a : List ℕ) → same a a ≡ true
+same_refl [] = refl
+same_refl (x ∷ a) = grind (same_refl a)
+
+-- The comparison of what is left at `i`: one byte, then the rest.
+pub same_drop : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+    → same (drop i a) (drop i b) ≡ (eqb x y && same (drop (suc i) a) (drop (suc i) b))
+same_drop a b i x y ga gb = rw (drop_at a i ga, drop_at b i gb) refl
+
+pub same_end : (a b : List ℕ) (i : ℕ) → length a ≤ i → length b ≤ i → same (drop i a) (drop i b) ≡ true
+same_end a b i la lb =
+    let da : drop i a ≡ [] = grind (lengths) in
+    let db : drop i b ≡ [] = grind (lengths) in
+    rw (da, db) refl
+
+-- Where a name is, in a list and more.
+pub position_le : (xs : List (List ℕ)) (name : List ℕ) → position xs name ≤ length xs
+position_le [] _ = omega
+position_le (x ∷ xs) name = grind (position_le xs name)
+
+pub position_past : (xs ys : List (List ℕ)) (name : List ℕ) → position xs name ≡ length xs
+    → position (xs ++ ys) name ≡ length xs + position ys name
+position_past [] _ _ _ = omega
+position_past (x ∷ xs) ys name h = grind (position_past xs ys name)
+
+pub position_found : (xs ys : List (List ℕ)) (name : List ℕ) → position xs name < length xs
+    → position (xs ++ ys) name ≡ position xs name
+position_found [] _ _ h = absurd (omega only (h))
+position_found (x ∷ xs) ys name h = grind (position_found xs ys name)
+
+-- One more name that is not the one.
+pub position_next : (xs : List (List ℕ)) (name v : List ℕ) (k : ℕ) → get_elem? xs k ≡ Some v → same v name ≡ false
+    → position (take k xs) name ≡ k → position (take (k + 1) xs) name ≡ k + 1
+position_next xs name v k got differs h =
+    let len : length (take k xs) ≡ k = length-take_of_le k xs (omega only (some_below xs k v got)) in
+    rw (take_next xs k got)
+      (position_past (take k xs) [ v ] name (h ∙ sym len) ∙ grind (len, differs))
+
+-- The name is at `k`.
+pub position_at : (xs : List (List ℕ)) (name v : List ℕ) (k : ℕ) → get_elem? xs k ≡ Some v → same v name ≡ true
+    → position (take k xs) name ≡ k → position xs name ≡ k
+position_at xs name v k got matches h =
+    let len : length (take k xs) ≡ k = length-take_of_le k xs (omega only (some_below xs k v got)) in
+    let whole : position (take k xs ++ drop k xs) name ≡ k + position (drop k xs) name =
+        position_past (take k xs) (drop k xs) name (h ∙ sym len) ∙ ap (λ n. n + position (drop k xs) name) len in
+    let here : position (drop k xs) name ≡ 0 = rw (drop_at xs k got) (grind (matches)) in
+    let back : position xs name ≡ position (take k xs ++ drop k xs) name =
+        ap (λ l. position l name) (sym (take-append-drop k xs)) in
+    back ∙ whole ∙ omega only (here)
+
+pub named_at : (xs : List (List ℕ)) (name : List ℕ) (k : ℕ) → position xs name ≡ k → k < length xs → named xs name ≡ xs
+named_at xs name k h lt = grind (h, lt)
+
+pub position_none : (xs : List (List ℕ)) (name : List ℕ) (k : ℕ) → length xs ≤ k → position (take k xs) name ≡ k
+    → position xs name ≡ length xs
+position_none xs name k le h =
+    let all : take k xs ≡ xs = take_of_length-le xs le in
+    let p : position xs name ≡ k = subst (λ l. position l name ≡ k) all h in
+    omega only (p, le, position_le xs name)

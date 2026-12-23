@@ -7,11 +7,12 @@ use crate::events::{Event, Tag, TagEnd};
 
 ghost {
     from Rattle.pulldown_cmark.specs.Writer use
-        after_write, before_space, code_open, end_tag, ends_line, escape, flush, go, hex, href_safe, html,
-        html_escaped, image_end, level, line, piece, piece_href, special, start_tag, title_part, write
+        after_write, align_attr, before_space, code_open, end_tag, ends_line, escape, flush, go, hex, href_safe, html,
+        html_escaped, image_end, level, line, named, piece, piece_href, special, start_tag, title_part, write
 };
 ghost { from Rattle.core.specs.Numbers.Decimal use of_natural };
 ghost { from native.List use get_or, take };
+ghost { from Rattle.pulldown_cmark.specs.Writer use same as same_bytes, number as number_of };
 
 /// Whether a byte stays as it is in a link's destination.
 fn is_href_safe(c: u8) -> bool
@@ -164,14 +165,81 @@ fn push_title(out: &mut String, title: &str)
     }
 }
 
-/// What a start writes; whether the output then ends a line.
-fn push_start(out: &mut String, nl: bool, tag: &Tag) -> bool
-    ensures { (out.new ≡ out.old ++ (start_tag nl tag.now).0) × (result ≡ (start_tag nl tag.now).1) }
+/// Whether two texts are the same.
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ same_bytes a.now b.now }
 {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// The number of a footnote's name: the one it has, or the next, which it then gets.
+fn number(names: &mut Vec<String>, name: &str) -> usize
+    ensures { result ≡ number_of names.old name.now }
+    ensures names { names.new ≡ named names.old name.now }
+{
+    for k in 0..names.len() {
+        if same(names[k].as_bytes(), name.as_bytes()) {
+            return k + 1;
+        }
+    }
+    let mut s = String::new();
+    s.push_str(name);
+    names.push(s);
+    names.len()
+}
+
+/// What a cell writes after `<th` or `<td`, by the alignment of its column.
+fn push_align(out: &mut String, a: u8)
+    ensures { out.new ≡ out.old ++ align_attr a }
+{
+    if a == 1 {
+        out.push_str(" style=\"text-align: left\">");
+    } else if a == 2 {
+        out.push_str(" style=\"text-align: center\">");
+    } else if a == 3 {
+        out.push_str(" style=\"text-align: right\">");
+    } else {
+        out.push_str(">");
+    }
+}
+
+/// What the writer remembers between events.
+#[derive(Drop)]
+struct Writer {
+    /// Whether the output ends a line.
+    nl: bool,
+    /// How deep the writer is in an image's text, and that image's title.
+    depth: usize,
+    title: String,
+    /// Whether the writer is in a table's head, the table's alignments, and the index of the row's next cell.
+    head: bool,
+    aligns: Vec<u8>,
+    cell: usize,
+    /// The footnote names that have numbers, in the order that they got them.
+    names: Vec<String>,
+}
+
+/// What a start writes, and what the writer then remembers.
+fn push_start(out: &mut String, w: &mut Writer, tag: &Tag)
+    ensures {
+        let r = start_tag w.old.nl w.old.head w.old.aligns w.old.cell w.old.names tag.now in
+        (out.new ≡ out.old ++ r.0) × (w.new.nl ≡ r.1) × (w.new.head ≡ r.2) × (w.new.aligns ≡ r.3)
+          × (w.new.cell ≡ r.4) × (w.new.names ≡ r.5) × (w.new.depth ≡ w.old.depth) × (w.new.title ≡ w.old.title)
+    }
+{
+    let nl = w.nl;
     match tag {
         Tag::Paragraph => {
             out.push_str(if nl { "<p>" } else { "\n<p>" });
-            false
+            w.nl = false;
         }
         Tag::Heading(l) => {
             if !nl {
@@ -180,23 +248,23 @@ fn push_start(out: &mut String, nl: bool, tag: &Tag) -> bool
             out.push_str("<h");
             out.push_str(level_text(*l));
             out.push_str(">");
-            false
+            w.nl = false;
         }
         Tag::BlockQuote => {
             out.push_str(if nl { "<blockquote>\n" } else { "\n<blockquote>\n" });
-            true
+            w.nl = true;
         }
         Tag::CodeBlock(info) => {
             if !nl {
                 out.push_str("\n");
             }
             push_code_open(out, info);
-            false
+            w.nl = false;
         }
-        Tag::HtmlBlock => nl,
+        Tag::HtmlBlock => {}
         Tag::List(None) => {
             out.push_str(if nl { "<ul>\n" } else { "\n<ul>\n" });
-            true
+            w.nl = true;
         }
         Tag::List(Some(n)) => {
             if !nl {
@@ -209,39 +277,82 @@ fn push_start(out: &mut String, nl: bool, tag: &Tag) -> bool
                 push_number(out, *n);
                 out.push_str("\">\n");
             }
-            true
+            w.nl = true;
         }
         Tag::Item => {
             out.push_str(if nl { "<li>" } else { "\n<li>" });
-            false
+            w.nl = false;
         }
         Tag::Emphasis => {
             out.push_str("<em>");
-            false
+            w.nl = false;
         }
         Tag::Strong => {
             out.push_str("<strong>");
-            false
+            w.nl = false;
         }
         Tag::Link(kind, dest, title) => {
             out.push_str(if *kind == 5 { "<a href=\"mailto:" } else { "<a href=\"" });
             escape_href(out, dest);
             push_title(out, title);
             out.push_str("\">");
-            false
+            w.nl = false;
         }
         Tag::Image(_, dest, _) => {
             out.push_str("<img src=\"");
             escape_href(out, dest);
             out.push_str("\" alt=\"");
-            false
+            w.nl = false;
+        }
+        Tag::Table(aligns) => {
+            w.aligns = aligns.clone();
+            out.push_str("<table>");
+            w.nl = false;
+        }
+        Tag::TableHead => {
+            w.head = true;
+            w.cell = 0;
+            out.push_str("<thead><tr>");
+            w.nl = false;
+        }
+        Tag::TableRow => {
+            w.cell = 0;
+            out.push_str("<tr>");
+            w.nl = false;
+        }
+        Tag::TableCell => {
+            out.push_str(if w.head { "<th" } else { "<td" });
+            let a = if w.cell < w.aligns.len() { w.aligns[w.cell] } else { 0 };
+            push_align(out, a);
+            w.nl = false;
+        }
+        Tag::Strikethrough => {
+            out.push_str("<del>");
+            w.nl = false;
+        }
+        Tag::FootnoteDefinition(name) => {
+            if !nl {
+                out.push_str("\n");
+            }
+            out.push_str("<div class=\"footnote-definition\" id=\"");
+            escape_html(out, name, false);
+            out.push_str("\"><sup class=\"footnote-definition-label\">");
+            let n = number(&mut w.names, name);
+            push_number(out, n as u64);
+            out.push_str("</sup>");
+            w.nl = false;
         }
     }
 }
 
-/// What an end writes; whether the output then ends a line.
-fn push_end(out: &mut String, nl: bool, tag: TagEnd) -> bool
-    ensures { (out.new ≡ out.old ++ (end_tag nl tag).0) × (result ≡ (end_tag nl tag).1) }
+/// What an end writes, and what the writer then remembers.
+fn push_end(out: &mut String, w: &mut Writer, tag: TagEnd)
+    ensures {
+        let r = end_tag w.old.nl w.old.head w.old.cell tag in
+        (out.new ≡ out.old ++ r.0) × (w.new.nl ≡ r.1) × (w.new.head ≡ r.2) × (w.new.cell ≡ r.3)
+          × (w.new.aligns ≡ w.old.aligns) × (w.new.names ≡ w.old.names) × (w.new.depth ≡ w.old.depth)
+          × (w.new.title ≡ w.old.title)
+    }
 {
     match tag {
         TagEnd::Paragraph => out.push_str("</p>\n"),
@@ -252,55 +363,65 @@ fn push_end(out: &mut String, nl: bool, tag: TagEnd) -> bool
         }
         TagEnd::BlockQuote => out.push_str("</blockquote>\n"),
         TagEnd::CodeBlock => out.push_str("</code></pre>\n"),
-        TagEnd::HtmlBlock => return nl,
+        TagEnd::HtmlBlock => return,
         TagEnd::List(true) => out.push_str("</ol>\n"),
         TagEnd::List(false) => out.push_str("</ul>\n"),
         TagEnd::Item => out.push_str("</li>\n"),
         TagEnd::Emphasis => {
             out.push_str("</em>");
-            return false;
+            w.nl = false;
+            return;
         }
         TagEnd::Strong => {
             out.push_str("</strong>");
-            return false;
+            w.nl = false;
+            return;
         }
         TagEnd::Link => {
             out.push_str("</a>");
-            return false;
+            w.nl = false;
+            return;
         }
-        TagEnd::Image => return nl,
+        TagEnd::Image => return,
+        TagEnd::Table => out.push_str("</tbody></table>\n"),
+        TagEnd::TableHead => {
+            out.push_str("</tr></thead><tbody>\n");
+            w.head = false;
+        }
+        TagEnd::TableRow => out.push_str("</tr>\n"),
+        TagEnd::TableCell => {
+            out.push_str(if w.head { "</th>" } else { "</td>" });
+            w.cell = w.cell.saturating_add(1);
+            w.nl = false;
+            return;
+        }
+        TagEnd::Strikethrough => {
+            out.push_str("</del>");
+            w.nl = false;
+            return;
+        }
+        TagEnd::FootnoteDefinition => out.push_str("</div>\n"),
     }
-    true
+    w.nl = true;
 }
 
-/// What the writer remembers between events.
-#[derive(Drop)]
-struct Writer {
-    /// Whether the output ends a line.
-    nl: bool,
-    /// How deep the writer is in the text of an image, or 0.
-    depth: usize,
-    /// The title of that image.
-    title: String,
-}
-
-/// One event.
 fn push_event(out: &mut String, w: &mut Writer, event: &Event, raw: bool)
     ensures {
-        let r = write raw w.old.nl w.old.depth w.old.title event.now in
+        let r = write raw w.old.nl w.old.depth w.old.title w.old.head w.old.aligns w.old.cell w.old.names event.now in
         (out.new ≡ out.old ++ r.0) × (w.new.nl ≡ r.1) × (w.new.depth ≡ r.2) × (w.new.title ≡ r.3)
+          × (w.new.head ≡ r.4) × (w.new.aligns ≡ r.5) × (w.new.cell ≡ r.6) × (w.new.names ≡ r.7)
     }
 {
     if w.depth == 0 {
         match event {
             Event::Start(tag) => {
-                w.nl = push_start(out, w.nl, tag);
+                push_start(out, w, tag);
                 if let Tag::Image(_, _, title) = tag {
                     w.depth = 1;
                     w.title = title.clone();
                 }
             }
-            Event::End(tag) => w.nl = push_end(out, w.nl, *tag),
+            Event::End(tag) => push_end(out, w, *tag),
             Event::Text(t) => {
                 escape_html(out, t, true);
                 w.nl = ends_with_newline(t);
@@ -334,6 +455,23 @@ fn push_event(out: &mut String, w: &mut Writer, event: &Event, raw: bool)
                 out.push_str(if w.nl { "<hr />\n" } else { "\n<hr />\n" });
                 w.nl = true;
             }
+            Event::TaskListMarker(checked) => {
+                if *checked {
+                    out.push_str("<input disabled=\"\" type=\"checkbox\" checked=\"\"/>\n");
+                } else {
+                    out.push_str("<input disabled=\"\" type=\"checkbox\"/>\n");
+                }
+                w.nl = true;
+            }
+            Event::FootnoteReference(name) => {
+                out.push_str("<sup class=\"footnote-reference\"><a href=\"#");
+                escape_html(out, name, false);
+                out.push_str("\">");
+                let n = number(&mut w.names, name);
+                push_number(out, n as u64);
+                out.push_str("</a></sup>");
+                w.nl = false;
+            }
         }
     } else {
         match event {
@@ -355,14 +493,25 @@ fn push_event(out: &mut String, w: &mut Writer, event: &Event, raw: bool)
                 out.push_str(" ");
                 w.nl = false;
             }
+            Event::TaskListMarker(checked) => {
+                out.push_str(if *checked { "[x]" } else { "[ ]" });
+                w.nl = false;
+            }
+            Event::FootnoteReference(name) => {
+                let n = number(&mut w.names, name);
+                out.push_str("[");
+                push_number(out, n as u64);
+                out.push_str("]");
+            }
         }
     }
 }
 
 fn push_all(out: &mut String, events: &[Event], raw: bool)
-    ensures { out.new ≡ out.old ++ go raw true 0 [] events.now }
+    ensures { out.new ≡ out.old ++ go raw true 0 [] true [] 0 [] events.now }
 {
-    let mut w = Writer { nl: true, depth: 0, title: String::new() };
+    let mut w =
+        Writer { nl: true, depth: 0, title: String::new(), head: true, aligns: Vec::new(), cell: 0, names: Vec::new() };
     for event in events {
         push_event(out, &mut w, event, raw);
     }

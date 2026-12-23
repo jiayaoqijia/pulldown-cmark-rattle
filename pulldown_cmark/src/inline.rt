@@ -853,6 +853,18 @@ impl<'a> P<'a> {
         }
     }
 
+    /// Unlinks the run `d`; a bound of `ob` at it moves to the run before it, which keeps out the same openers, so
+    /// that a later search stops there and does not walk down to the bottom.
+    fn unlink_below(&mut self, d: usize, ob: &mut [usize; 12]) {
+        let before = self.delim(d).prev;
+        for k in 0..12 {
+            if ob[k] == d {
+                ob[k] = before;
+            }
+        }
+        self.unlink(d);
+    }
+
     fn process_emphasis(&mut self, bottom: usize) {
         // The text of a link has its own bound for `~`, as the crate reads it apart.
         let saved_floor = self.tilde_floor;
@@ -935,15 +947,15 @@ impl<'a> P<'a> {
                         break;
                     }
                     let nx = self.delim(m).next;
-                    self.unlink(m);
+                    self.unlink_below(m, &mut ob);
                     m = nx;
                 }
                 if self.remaining(oi) == 0 {
-                    self.unlink(o);
+                    self.unlink_below(o, &mut ob);
                 }
                 if self.remaining(ci) == 0 {
                     let nx = self.delim(cl).next;
-                    self.unlink(cl);
+                    self.unlink_below(cl, &mut ob);
                     closer = nx;
                 }
             } else {
@@ -955,7 +967,7 @@ impl<'a> P<'a> {
                 }
                 let nx = cd.next;
                 if !cd.can_open {
-                    self.unlink(cl);
+                    self.unlink_below(cl, &mut ob);
                 }
                 closer = nx;
             }

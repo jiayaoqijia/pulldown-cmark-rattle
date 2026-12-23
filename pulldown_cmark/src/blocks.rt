@@ -1,0 +1,933 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The first pass: the lines of the text become a tree of blocks, as in the CommonMark spec's appendix.
+
+use crate::refs::{Refs, scan_refdef};
+use crate::scan;
+use crate::util::{add, at, id_at, is_ascii_ws, is_eol, is_space_tab, last_id, push_slice, sub};
+
+pub const ROOT: u8 = 0;
+pub const QUOTE: u8 = 1;
+pub const LIST: u8 = 2;
+pub const ITEM: u8 = 3;
+pub const PARA: u8 = 4;
+pub const HEADING: u8 = 5;
+pub const ICODE: u8 = 6;
+pub const FCODE: u8 = 7;
+pub const HTML: u8 = 8;
+pub const RULE: u8 = 9;
+
+/// A line of a block: `spaces` spaces, then `text[start..end]`.
+#[derive(Clone, Copy, Drop)]
+pub struct Line {
+    pub spaces: usize,
+    pub start: usize,
+    pub end: usize,
+    /// Whether a line end follows it in the text.
+    pub eol: bool,
+}
+
+#[derive(Drop)]
+pub struct Block {
+    pub kind: u8,
+    pub children: Vec<usize>,
+    pub last_line_blank: bool,
+    pub start_line: usize,
+    pub start: usize,
+    pub end: usize,
+    // lists and items
+    pub ordered: bool,
+    pub marker: u8,
+    pub number: u64,
+    pub tight: bool,
+    pub marker_offset: usize,
+    pub padding: usize,
+    // headings
+    pub level: u8,
+    pub setext: bool,
+    // code
+    pub fence_char: u8,
+    pub fence_len: usize,
+    pub fence_offset: usize,
+    pub info: Vec<u8>,
+    // html
+    pub html_type: u8,
+    pub lines: Vec<Line>,
+    /// For a paragraph after its definitions are read: its text, where each line starts, and where the text
+    /// after the definitions starts.
+    pub content: Vec<u8>,
+    pub map: Vec<(usize, usize)>,
+    pub skip: usize,
+    pub removed: bool,
+}
+
+fn new_block(kind: u8, start_line: usize, start: usize) -> Block {
+    Block {
+        kind,
+        children: Vec::new(),
+        last_line_blank: false,
+        start_line,
+        start,
+        end: start,
+        ordered: false,
+        marker: 0,
+        number: 0,
+        tight: true,
+        marker_offset: 0,
+        padding: 0,
+        level: 0,
+        setext: false,
+        fence_char: 0,
+        fence_len: 0,
+        fence_offset: 0,
+        info: Vec::new(),
+        html_type: 0,
+        lines: Vec::new(),
+        content: Vec::new(),
+        map: Vec::new(),
+        skip: 0,
+        removed: false,
+    }
+}
+
+#[derive(Drop)]
+pub struct Doc {
+    pub blocks: Vec<Block>,
+    pub refs: Refs,
+}
+
+#[derive(Drop)]
+struct P<'a> {
+    t: &'a [u8],
+    blocks: Vec<Block>,
+    open: Vec<usize>,
+    refs: Refs,
+    line_no: usize,
+    // the current line
+    line_end: usize,
+    pos: usize,
+    col: usize,
+    partial: bool,
+    fns: usize,
+    fns_col: usize,
+    indent: usize,
+    blank: bool,
+}
+
+/// The block tree of a text.
+pub fn parse(t: &[u8]) -> Doc {
+    let mut p = P {
+        t,
+        blocks: Vec::new(),
+        open: Vec::new(),
+        refs: Refs::new(),
+        line_no: 0,
+        line_end: 0,
+        pos: 0,
+        col: 0,
+        partial: false,
+        fns: 0,
+        fns_col: 0,
+        indent: 0,
+        blank: false,
+    };
+    p.blocks.push(new_block(ROOT, 0, 0));
+    p.open.push(0);
+    let mut start: usize = 0;
+    for i in 0..t.len() {
+        if i < start {
+            continue;
+        }
+        let mut end = t.len();
+        for j in i..t.len() {
+            if is_eol(at(t, j)) {
+                end = j;
+                break;
+            }
+        }
+        let mut next = end;
+        if end < t.len() {
+            if at(t, end) == b'\r' && at(t, end + 1) == b'\n' {
+                next = add(end, 2);
+            } else {
+                next = end + 1;
+            }
+        }
+        p.line_no = add(p.line_no, 1);
+        p.process_line(i, end);
+        start = next;
+    }
+    for _ in 0..p.open.len() {
+        p.close_top();
+    }
+    Doc { blocks: p.blocks, refs: p.refs }
+}
+
+/// Columns to the next tab stop.
+fn to_tab(col: usize) -> usize {
+    4 - col % 4
+}
+
+impl<'a> P<'a> {
+    fn tip(&self) -> usize {
+        last_id(self.open.as_slice())
+    }
+
+    fn kind(&self, b: usize) -> u8 {
+        match self.blocks.get(b) {
+            Some(x) => x.kind,
+            None => ROOT,
+        }
+    }
+
+    fn children_len(&self, b: usize) -> usize {
+        match self.blocks.get(b) {
+            Some(x) => x.children.len(),
+            None => 0,
+        }
+    }
+
+    fn last_child(&self, b: usize) -> usize {
+        match self.blocks.get(b) {
+            Some(x) => last_id(x.children.as_slice()),
+            None => 0,
+        }
+    }
+
+    fn end_of(&self, b: usize) -> usize {
+        match self.blocks.get(b) {
+            Some(x) => x.end,
+            None => 0,
+        }
+    }
+
+    fn set_end(&mut self, b: usize, e: usize) {
+        if let Some(x) = self.blocks.get_mut(b) {
+            x.end = e;
+        }
+    }
+
+    fn set_last_line_blank(&mut self, b: usize, v: bool) {
+        if let Some(x) = self.blocks.get_mut(b) {
+            x.last_line_blank = v;
+        }
+    }
+
+    fn last_line_blank(&self, b: usize) -> bool {
+        match self.blocks.get(b) {
+            Some(x) => x.last_line_blank,
+            None => false,
+        }
+    }
+
+    fn peek(&self, i: usize) -> u8 {
+        if i < self.line_end { at(self.t, i) } else { b'\n' }
+    }
+
+    fn advance(&mut self, count: usize, columns: bool) {
+        let mut count = count;
+        // each step takes one from `count`
+        for _ in 0..count {
+            if count == 0 || self.pos >= self.line_end {
+                break;
+            }
+            let c = at(self.t, self.pos);
+            if c == b'\t' {
+                let w = to_tab(self.col);
+                if columns {
+                    self.partial = w > count;
+                    let n = if count < w { count } else { w };
+                    self.col = add(self.col, n);
+                    if !self.partial {
+                        self.pos = add(self.pos, 1);
+                    }
+                    count -= n;
+                } else {
+                    self.partial = false;
+                    self.col = add(self.col, w);
+                    self.pos = add(self.pos, 1);
+                    count -= 1;
+                }
+            } else {
+                self.partial = false;
+                self.pos = add(self.pos, 1);
+                self.col = add(self.col, 1);
+                count -= 1;
+            }
+        }
+    }
+
+    fn find_nonspace(&mut self) {
+        let mut i = self.pos;
+        let mut col = self.col;
+        for j in self.pos..self.line_end {
+            let c = at(self.t, j);
+            if c == b' ' {
+                col = add(col, 1);
+            } else if c == b'\t' {
+                col = add(col, to_tab(col));
+            } else {
+                break;
+            }
+            i = j + 1;
+        }
+        self.fns = i;
+        self.fns_col = col;
+        self.indent = sub(col, self.col);
+        self.blank = i >= self.line_end;
+    }
+
+    /// The rest of the line as a line of content, with the rest of a tab that was partly taken as spaces.
+    fn rest(&self) -> Line {
+        let eol = self.line_end < self.t.len();
+        if self.partial {
+            Line { spaces: to_tab(self.col), start: add(self.pos, 1), end: self.line_end, eol }
+        } else {
+            Line { spaces: 0, start: self.pos, end: self.line_end, eol }
+        }
+    }
+
+    fn add_line(&mut self, b: usize, line: Line) {
+        let e = self.line_end;
+        if let Some(x) = self.blocks.get_mut(b) {
+            x.lines.push(line);
+            x.end = e;
+        }
+    }
+
+    fn add_child(&mut self, kind: u8, start: usize) -> usize {
+        for _ in 0..self.open.len() {
+            if can_contain(self.kind(self.tip()), kind) {
+                break;
+            }
+            self.close_top();
+        }
+        let id = self.blocks.len();
+        let parent = self.tip();
+        let line_no = self.line_no;
+        self.blocks.push(new_block(kind, line_no, start));
+        if let Some(x) = self.blocks.get_mut(parent) {
+            x.children.push(id);
+        }
+        self.open.push(id);
+        id
+    }
+
+    fn close_top(&mut self) {
+        let b = self.tip();
+        if self.open.pop().is_some() {
+            self.finalize(b);
+        }
+    }
+
+    fn close_to(&mut self, n: usize) {
+        for _ in 0..self.open.len() {
+            if self.open.len() <= n {
+                break;
+            }
+            self.close_top();
+        }
+    }
+
+    /// Whether a block quote at `b` continues: up to three columns of space, where a tab may be taken in part,
+    /// then `>`, as the crate does it.
+    fn continue_quote(&mut self) -> bool {
+        let mut k = self.pos;
+        let mut col = self.col;
+        let mut budget: usize = 3;
+        let mut over = false;
+        if self.partial {
+            let w = to_tab(col);
+            k = add(k, 1);
+            col = add(col, w);
+            if w > budget {
+                over = true;
+                budget = 0;
+            } else {
+                budget -= w;
+            }
+        }
+        for j in k..self.line_end {
+            if budget == 0 {
+                break;
+            }
+            let c = at(self.t, j);
+            if c == b' ' {
+                col = add(col, 1);
+                budget -= 1;
+            } else if c == b'\t' {
+                let w = to_tab(col);
+                col = add(col, w);
+                if w > budget {
+                    over = true;
+                    budget = 0;
+                } else {
+                    budget -= w;
+                }
+            } else {
+                break;
+            }
+            k = j + 1;
+        }
+        if self.peek(k) == b'>' {
+            self.pos = add(k, 1);
+            self.col = add(col, 1);
+            self.partial = false;
+            if !over && is_space_tab(self.peek(self.pos)) {
+                self.advance(1, true);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn process_line(&mut self, start: usize, end: usize) {
+        self.line_end = end;
+        self.pos = start;
+        self.col = 0;
+        self.partial = false;
+
+        // Which open blocks this line continues.
+        let mut matched: usize = 1;
+        let mut all_matched = true;
+        for _ in 0..self.open.len() {
+            if matched >= self.open.len() {
+                break;
+            }
+            let b = id_at(self.open.as_slice(), matched);
+            self.find_nonspace();
+            let k = self.kind(b);
+            let ok = if k == QUOTE {
+                self.continue_quote()
+            } else if k == ITEM {
+                let (need, empty) = match self.blocks.get(b) {
+                    Some(x) => (add(x.marker_offset, x.padding), x.children.len() == 0),
+                    None => (0, true),
+                };
+                if self.blank && empty {
+                    false
+                } else if self.indent >= need {
+                    self.advance(need, true);
+                    true
+                } else if self.blank {
+                    let n = sub(self.fns, self.pos);
+                    self.advance(n, false);
+                    true
+                } else {
+                    false
+                }
+            } else if k == ICODE {
+                if self.indent >= 4 {
+                    self.advance(4, true);
+                    true
+                } else if self.blank {
+                    let n = sub(self.fns, self.pos);
+                    self.advance(n, false);
+                    true
+                } else {
+                    false
+                }
+            } else if k == FCODE {
+                let (fc, fl, offset) = match self.blocks.get(b) {
+                    Some(x) => (x.fence_char, x.fence_len, x.fence_offset),
+                    None => (0, 0, 0),
+                };
+                let at_end = self.indent <= 3 && self.blank && self.line_end == self.t.len();
+                if at_end
+                    || (self.indent <= 3
+                        && self.peek(self.fns) == fc
+                        && scan::closing_fence(self.t, self.fns, self.line_end, fc, fl))
+                {
+                    // The closing fence ends the block and the line.
+                    self.close_to(matched);
+                    return;
+                }
+                for _ in 0..offset {
+                    if !is_space_tab(self.peek(self.pos)) {
+                        break;
+                    }
+                    self.advance(1, true);
+                }
+                true
+            } else if k == HTML {
+                let ty = match self.blocks.get(b) {
+                    Some(x) => x.html_type,
+                    None => 0,
+                };
+                ty <= 5 || ty >= 8 || !self.blank
+            } else if k == PARA {
+                !self.blank
+            } else {
+                k == LIST
+            };
+            if !ok {
+                all_matched = false;
+                break;
+            }
+            matched += 1;
+        }
+        // `matched` open blocks continue: the last of them is open[matched - 1].
+        let last_matched = id_at(self.open.as_slice(), sub(matched, 1));
+        let old_tip = self.tip();
+        let para_open = self.kind(old_tip) == PARA;
+        let mut maybe_lazy = para_open;
+        let mut container = last_matched;
+        let mut opened = false;
+        let mut fence_line = false;
+
+        // New blocks that start on this line: each one that lets another follow takes at least one byte.
+        for _ in 0..add(sub(end, start), 1) {
+            let ck = self.kind(container);
+            if ck == FCODE || ck == ICODE || ck == HTML {
+                break;
+            }
+            self.find_nonspace();
+            let indented = self.indent >= 4;
+            let c = self.peek(self.fns);
+            if !indented && c == b'>' {
+                let n = sub(add(self.fns, 1), self.pos);
+                self.advance(n, false);
+                if is_space_tab(self.peek(self.pos)) {
+                    self.advance(1, true);
+                }
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(QUOTE, self.fns);
+                maybe_lazy = false;
+                continue;
+            }
+            let atx = if !indented { scan::atx_start(self.t, self.fns, self.line_end) } else { 0 };
+            if atx > 0 {
+                let s = self.fns;
+                let n = sub(add(self.fns, atx), self.pos);
+                self.advance(n, false);
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(HEADING, s);
+                let level = sub(scan::skip_byte(self.t, s, self.line_end, b'#'), s);
+                if let Some(x) = self.blocks.get_mut(container) {
+                    x.level = if level < 7 { level as u8 } else { 6 };
+                }
+                break;
+            }
+            let fence = if !indented { scan::open_fence(self.t, self.fns, self.line_end) } else { 0 };
+            if fence > 0 {
+                let s = self.fns;
+                let offset = sub(self.fns, self.pos);
+                let fc = at(self.t, self.fns);
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(FCODE, s);
+                // The info string.
+                let mut a = add(s, fence);
+                for j in a..self.line_end {
+                    if !is_ascii_ws(at(self.t, j)) {
+                        break;
+                    }
+                    a = j + 1;
+                }
+                let mut z = self.line_end;
+                for _ in a..self.line_end {
+                    if z > a && is_ascii_ws(at(self.t, z - 1)) {
+                        z -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let info = scan::unescape(self.t, a, z);
+                if let Some(x) = self.blocks.get_mut(container) {
+                    x.fence_char = fc;
+                    x.fence_len = fence;
+                    x.fence_offset = offset;
+                    x.info = info;
+                }
+                self.pos = self.line_end;
+                fence_line = true;
+                break;
+            }
+            let html = if !indented && c == b'<' {
+                let ty = scan::html_block_start(self.t, self.fns, self.line_end);
+                if ty > 0 {
+                    ty
+                } else if ck != PARA && !maybe_lazy && scan::html_block_7(self.t, self.fns, self.line_end) {
+                    7
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if html > 0 {
+                let s = self.fns;
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(HTML, s);
+                if let Some(x) = self.blocks.get_mut(container) {
+                    x.html_type = html;
+                }
+                break;
+            }
+            if !indented && ck == PARA {
+                let lev = scan::setext_line(self.t, self.fns, self.line_end);
+                if lev > 0 {
+                    let has_content = self.resolve_refs(container);
+                    if has_content {
+                        let e = self.line_end;
+                        if let Some(x) = self.blocks.get_mut(container) {
+                            x.kind = HEADING;
+                            x.setext = true;
+                            x.level = lev;
+                            x.end = e;
+                        }
+                        self.pos = self.line_end;
+                        // The heading is complete.
+                        opened = true;
+                        break;
+                    }
+                }
+            }
+            let rule = !indented
+                && !(ck == PARA && !all_matched)
+                && scan::thematic_break(self.t, self.fns, self.line_end);
+            if rule {
+                let s = self.fns;
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(RULE, s);
+                let e = self.line_end;
+                self.set_end(container, e);
+                self.pos = self.line_end;
+                break;
+            }
+            if (!indented || ck == LIST) && self.indent < 4 {
+                let m = scan::list_marker(self.t, self.fns, self.line_end, ck == PARA);
+                if m.len > 0 {
+                    let s = self.fns;
+                    let marker_offset = self.indent;
+                    let n = sub(add(self.fns, m.len), self.pos);
+                    self.advance(n, false);
+                    // The spaces after the marker.
+                    let save_pos = self.pos;
+                    let save_col = self.col;
+                    let save_partial = self.partial;
+                    for _ in 0..6 {
+                        if sub(self.col, save_col) > 5 || !is_space_tab(self.peek(self.pos)) {
+                            break;
+                        }
+                        self.advance(1, true);
+                    }
+                    let i = sub(self.col, save_col);
+                    let padding;
+                    if i >= 5 || i < 1 || self.pos >= self.line_end {
+                        padding = add(m.len, 1);
+                        self.pos = save_pos;
+                        self.col = save_col;
+                        self.partial = save_partial;
+                        if i > 0 {
+                            self.advance(1, true);
+                        }
+                    } else {
+                        padding = add(m.len, i);
+                    }
+                    self.close_unmatched(matched, &mut opened);
+                    let tip = self.tip();
+                    let same = match self.blocks.get(tip) {
+                        Some(x) => x.kind == LIST && x.ordered == m.ordered && x.marker == m.marker,
+                        None => false,
+                    };
+                    if !same {
+                        container = self.add_child(LIST, s);
+                        if let Some(x) = self.blocks.get_mut(container) {
+                            x.ordered = m.ordered;
+                            x.marker = m.marker;
+                            x.number = m.number;
+                        }
+                    }
+                    container = self.add_child(ITEM, s);
+                    if let Some(x) = self.blocks.get_mut(container) {
+                        x.ordered = m.ordered;
+                        x.marker = m.marker;
+                        x.marker_offset = marker_offset;
+                        x.padding = padding;
+                    }
+                    maybe_lazy = false;
+                    continue;
+                }
+            }
+            if indented && !maybe_lazy && !self.blank {
+                self.advance(4, true);
+                let s = self.pos;
+                self.close_unmatched(matched, &mut opened);
+                container = self.add_child(ICODE, s);
+                break;
+            }
+            break;
+        }
+
+        // The text of the line.
+        self.find_nonspace();
+        let ck = self.kind(container);
+        if self.blank && self.children_len(container) > 0 {
+            let last = self.last_child(container);
+            self.set_last_line_blank(last, true);
+        }
+        let fresh_item = match self.blocks.get(container) {
+            Some(x) => ck == ITEM && x.children.len() == 0 && x.start_line == self.line_no,
+            None => false,
+        };
+        let llb = self.blank
+            && ck != QUOTE
+            && ck != HEADING
+            && ck != RULE
+            && ck != FCODE
+            && ck != HTML
+            && !fresh_item;
+        self.set_last_line_blank(container, llb);
+        // Its ancestors on the open path don't end with a blank line.
+        for k in 0..self.open.len() {
+            let b = id_at(self.open.as_slice(), k);
+            if b == container {
+                break;
+            }
+            self.set_last_line_blank(b, false);
+        }
+
+        let lazy = !opened
+            && old_tip != last_matched
+            && container == last_matched
+            && !self.blank
+            && self.kind(old_tip) == PARA;
+        if lazy {
+            let mut l = self.rest();
+            l.spaces = 0;
+            self.add_line(old_tip, l);
+            return;
+        }
+        if !opened {
+            self.close_to(matched);
+        }
+        let setext = match self.blocks.get(container) {
+            Some(x) => x.kind == HEADING && x.setext,
+            None => false,
+        };
+        if setext {
+            self.close_top();
+            return;
+        }
+        if fence_line {
+            return;
+        }
+        if ck == ICODE || ck == FCODE {
+            let l = self.rest();
+            self.add_line(container, l);
+        } else if ck == HTML {
+            let (first, ty) = match self.blocks.get(container) {
+                Some(x) => (x.lines.len() == 0, x.html_type),
+                None => (false, 0),
+            };
+            let mut l = self.rest();
+            if first {
+                // the first line has its indentation as spaces
+                l.spaces = sub(self.fns_col, self.col);
+                l.start = self.fns;
+            }
+            self.add_line(container, l);
+            if scan::html_block_end(self.t, l.start, self.line_end, ty) {
+                self.close_top();
+            }
+        } else if ck == RULE {
+            self.close_top();
+        } else if ck == HEADING {
+            let (s, e) = scan::atx_content(self.t, self.fns, self.line_end);
+            let eol = self.line_end < self.t.len();
+            self.add_line(container, Line { spaces: 0, start: s, end: e, eol });
+            self.close_top();
+        } else if self.blank {
+            // nothing
+        } else if ck == PARA {
+            let mut l = self.rest();
+            l.spaces = 0;
+            self.add_line(container, l);
+        } else {
+            let s = self.fns;
+            let p = self.add_child(PARA, s);
+            let eol = self.line_end < self.t.len();
+            let l = Line { spaces: 0, start: s, end: self.line_end, eol };
+            self.add_line(p, l);
+        }
+    }
+
+    /// Before the first new block of a line: the open blocks that the line doesn't continue are closed.
+    fn close_unmatched(&mut self, matched: usize, opened: &mut bool) {
+        if !*opened {
+            self.close_to(matched);
+            *opened = true;
+        }
+    }
+
+    /// The text of a paragraph, its lines joined by their line ends, and where each line starts in the text.
+    fn gather(&self, b: usize) -> (Vec<u8>, Vec<(usize, usize)>) {
+        let mut content = Vec::new();
+        let mut map = Vec::new();
+        if let Some(x) = self.blocks.get(b) {
+            let mut before: usize = 0;
+            let mut first = true;
+            for l in x.lines.as_slice() {
+                if !first {
+                    // the line end of the line before, as in the text
+                    if at(self.t, before) == b'\r' {
+                        content.push(b'\r');
+                        if at(self.t, add(before, 1)) == b'\n' {
+                            content.push(b'\n');
+                        }
+                    } else {
+                        content.push(b'\n');
+                    }
+                }
+                first = false;
+                map.push((content.len(), l.start));
+                push_slice(&mut content, self.t, l.start, l.end);
+                before = l.end;
+            }
+        }
+        // The last line has its trailing spaces cut.
+        for _ in 0..content.len() {
+            let n = content.len();
+            if n > 0 && is_space_tab(at(content.as_slice(), n - 1)) {
+                content.pop();
+            } else {
+                break;
+            }
+        }
+        (content, map)
+    }
+
+    /// Reads the link reference definitions at the start of a paragraph; whether any text is left.
+    fn resolve_refs(&mut self, b: usize) -> bool {
+        let (content, map) = self.gather(b);
+        let c = content.as_slice();
+        let mut pos: usize = 0;
+        // each definition takes at least one byte
+        for _ in 0..c.len() + 1 {
+            let q = scan::skip_space_tab(c, pos, c.len());
+            let r = scan_refdef(c, q);
+            if r.end <= pos {
+                break;
+            }
+            pos = r.end;
+            self.refs.add(r.key, r.dest, r.title);
+        }
+        let mut left = false;
+        for i in pos..c.len() {
+            if !is_ascii_ws(at(c, i)) {
+                left = true;
+                break;
+            }
+        }
+        if let Some(x) = self.blocks.get_mut(b) {
+            x.content = content;
+            x.map = map;
+            x.skip = pos;
+        }
+        left
+    }
+
+    fn finalize(&mut self, b: usize) {
+        let k = self.kind(b);
+        if k == PARA {
+            let has = self.resolve_refs(b);
+            if !has {
+                if let Some(x) = self.blocks.get_mut(b) {
+                    x.removed = true;
+                }
+            }
+        } else if k == ICODE {
+            let t = self.t;
+            if let Some(x) = self.blocks.get_mut(b) {
+                // the blank lines at the end go
+                let mut n = x.lines.len();
+                for _ in 0..x.lines.len() {
+                    if n == 0 {
+                        break;
+                    }
+                    let blank = match x.lines.get(n - 1) {
+                        Some(l) => scan::skip_space_tab(t, l.start, l.end) >= l.end,
+                        None => false,
+                    };
+                    if !blank {
+                        break;
+                    }
+                    n -= 1;
+                }
+                x.lines.truncate(n);
+            }
+        } else if k == LIST {
+            let mut tight = true;
+            let items = match self.blocks.get(b) {
+                Some(x) => x.children.clone(),
+                None => Vec::new(),
+            };
+            let n = items.len();
+            for i in 0..n {
+                if !tight {
+                    break;
+                }
+                let item = id_at(items.as_slice(), i);
+                let more = i + 1 < n;
+                if self.last_line_blank(item) && more {
+                    tight = false;
+                }
+                let subs = match self.blocks.get(item) {
+                    Some(x) => x.children.clone(),
+                    None => Vec::new(),
+                };
+                for j in 0..subs.len() {
+                    if !tight {
+                        break;
+                    }
+                    if (more || j + 1 < subs.len()) && self.ends_with_blank(id_at(subs.as_slice(), j)) {
+                        tight = false;
+                    }
+                }
+            }
+            if n > 0 {
+                let e = self.end_of(last_id(items.as_slice()));
+                if let Some(x) = self.blocks.get_mut(b) {
+                    x.tight = tight;
+                    x.end = e;
+                }
+            } else if let Some(x) = self.blocks.get_mut(b) {
+                x.tight = tight;
+            }
+        } else if k == ITEM || k == QUOTE {
+            if self.children_len(b) > 0 {
+                let e = self.end_of(self.last_child(b));
+                if e > self.end_of(b) {
+                    self.set_end(b, e);
+                }
+            }
+        }
+    }
+
+    /// Whether a block, or the last child of a list or item down from it, ends with a blank line.
+    fn ends_with_blank(&self, b: usize) -> bool {
+        let mut cur = b;
+        // a child has a larger index than its parent, so the walk is no longer than the arena
+        for _ in 0..self.blocks.len() {
+            if self.last_line_blank(cur) {
+                return true;
+            }
+            let k = self.kind(cur);
+            if (k == LIST || k == ITEM) && self.children_len(cur) > 0 {
+                cur = self.last_child(cur);
+            } else {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+fn can_contain(parent: u8, child: u8) -> bool {
+    if parent == LIST {
+        return child == ITEM;
+    }
+    (parent == ROOT || parent == QUOTE || parent == ITEM) && child != ITEM
+}

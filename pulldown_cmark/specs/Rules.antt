@@ -1,0 +1,60 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Three rules of CommonMark's block structure, as definitions over the bytes of a line after its indentation.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, drop, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use get_or
+
+abbrev pub is_space_tab : ℕ → Bool
+is_space_tab x = eqb x 32 || eqb x 9
+
+-- How many copies of `c` the line starts with.
+abbrev pub run : ℕ → List ℕ → ℕ
+run _ [] = 0
+run c (x ∷ r) = cond (eqb x c) (suc (run c r)) 0
+
+-- How many spaces and tabs the line starts with.
+abbrev pub blanks : List ℕ → ℕ
+blanks [] = 0
+blanks (x ∷ r) = cond (is_space_tab x) (suc (blanks r)) 0
+
+-- How many bytes of the line are `c`.
+abbrev pub count : ℕ → List ℕ → ℕ
+count _ [] = 0
+count c (x ∷ r) = cond (eqb x c) 1 0 + count c r
+
+-- Whether the line has `c`.
+abbrev pub has : ℕ → List ℕ → Bool
+has _ [] = false
+has c (x ∷ r) = eqb x c || has c r
+
+-- Whether each byte of the line is `c`, a space or a tab.
+abbrev pub only : ℕ → List ℕ → Bool
+only _ [] = true
+only c (x ∷ r) = (eqb x c || is_space_tab x) && only c r
+
+-- A thematic break (spec 4.1): three or more of the same `*`, `-` or `_`, and between them only spaces and tabs.
+abbrev pub thematic : List ℕ → Bool
+thematic [] = false
+thematic (c ∷ r) = (eqb c 42 || eqb c 45 || eqb c 95) && only c (c ∷ r) && leb 3 (count c (c ∷ r))
+
+-- The opening of an ATX heading (spec 4.2): one to six `#`, then a space, a tab or the end of the line. Its length
+-- with the spaces and tabs after it, or 0 if the line doesn't start one.
+abbrev pub atx_after : List ℕ → ℕ → ℕ
+atx_after l n =
+  cond (leb 1 n && leb n 6 && (eqb n (length l) || is_space_tab (get_or l n 0))) (n + blanks (drop n l)) 0
+
+abbrev pub atx_open : List ℕ → ℕ
+atx_open l = atx_after l (run 35 l)
+
+-- The opening fence of a code block (spec 4.5): three or more backticks or tildes, and after backticks no backtick on
+-- the rest of the line. Its length, or 0 if the line doesn't start one.
+abbrev pub fence_after : List ℕ → ℕ → ℕ → ℕ
+fence_after l c n = cond ((eqb c 96 || eqb c 126) && leb 3 n && (eqb c 126 || not (has 96 (drop n l)))) n 0
+
+abbrev pub fence_open : List ℕ → ℕ
+fence_open [] = 0
+fence_open (c ∷ r) = fence_after (c ∷ r) c (run c (c ∷ r))

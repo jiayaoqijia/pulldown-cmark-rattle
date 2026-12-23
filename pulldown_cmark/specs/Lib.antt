@@ -1,0 +1,134 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the events are, and when a list of them is well nested.
+
+pub mod Rules
+pub mod Writer
+
+pub use Rattle.core.specs.Traits.Iterator as iter
+pub use Rattle.core.specs.Traits.Iterator.Remaining as remaining
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌,
+    ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Text.Str use IsRange
+from Rattle.core.specs.Traits.Iterator use Lifted, Steps
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.Option use none, some
+from Rattle.pulldown_cmark.types use
+    BlockQuote, Code, CodeBlock, Emphasis, End, HardBreak, Heading, Html, HtmlBlock, Image, InlineHtml, Item, Link,
+    Paragraph, Rule, SoftBreak, Start, Strong, Text, events-Event, events-Tag, events-TagEnd
+from Rattle.pulldown_cmark.types use List as Listing
+
+-- The end that closes a tag.
+abbrev pub end_of : events-Tag → events-TagEnd
+end_of Paragraph = Paragraph
+end_of (Heading level) = Heading level
+end_of BlockQuote = BlockQuote
+end_of (CodeBlock _) = CodeBlock
+end_of HtmlBlock = HtmlBlock
+end_of (Listing None) = Listing false
+end_of (Listing (Some _)) = Listing true
+end_of Item = Item
+end_of Emphasis = Emphasis
+end_of Strong = Strong
+end_of (Link _ _ _) = Link
+end_of (Image _ _ _) = Image
+
+-- A number for each end, different for different ends.
+abbrev pub code : events-TagEnd → ℕ
+code Paragraph = 0
+code BlockQuote = 1
+code CodeBlock = 2
+code HtmlBlock = 3
+code Item = 4
+code Emphasis = 5
+code Strong = 6
+code Link = 7
+code Image = 8
+code (Listing false) = 9
+code (Listing true) = 10
+code (Heading level) = 11 + level
+
+-- One event, on the ends still to come, the innermost first.
+abbrev pub step : List events-TagEnd → events-Event → Option (List events-TagEnd)
+step pending (Start tag) = Some (end_of tag ∷ pending)
+step [] (End _) = None
+step (last ∷ pending) (End tag) = cond (eqb (code last) (code tag)) (Some pending) None
+step pending (Text _) = Some pending
+step pending (Code _) = Some pending
+step pending (Html _) = Some pending
+step pending (InlineHtml _) = Some pending
+step pending SoftBreak = Some pending
+step pending HardBreak = Some pending
+step pending Rule = Some pending
+
+-- The events in turn: `None` once an end closes nothing or another tag.
+abbrev pub run : Option (List events-TagEnd) → List events-Event → Option (List events-TagEnd)
+run None _ = None
+run (Some pending) [] = Some pending
+run (Some pending) (event ∷ rest) = run (step pending event) rest
+
+abbrev pub after : Option (List events-TagEnd) → events-Event → Option (List events-TagEnd)
+after None _ = None
+after (Some pending) event = step pending event
+
+-- Each end closes the tag opened last and still pending, and every tag is closed.
+abbrev pub Balanced : List events-Event → Type 0
+Balanced events = run (Some []) events ≡ Some []
+
+-- The ends of the pending tags, the one opened last first.
+abbrev pub ends : List (events-TagEnd × ℕ × ℕ) → List events-TagEnd
+ends [] = []
+ends (entry ∷ rest) = ends rest ++ [ entry.0 ]
+
+-- Every range starts and ends at a character of the text.
+abbrev pub Fits : List ℕ → List (ℕ × ℕ) → Type 0
+Fits _ [] = ⊤
+Fits text (range ∷ rest) = IsRange text range.0 range.1 × Fits text rest
+
+abbrev pub FitsOpen : List ℕ → List (events-TagEnd × ℕ × ℕ) → Type 0
+FitsOpen _ [] = ⊤
+FitsOpen text (entry ∷ rest) = IsRange text entry.1 entry.2 × FitsOpen text rest
+
+-- An event that opens and closes nothing.
+abbrev pub IsLeaf : events-Event → Type 0
+IsLeaf (Start _) = ⊥
+IsLeaf (End _) = ⊥
+IsLeaf (Text _) = ⊤
+IsLeaf (Code _) = ⊤
+IsLeaf (Html _) = ⊤
+IsLeaf (InlineHtml _) = ⊤
+IsLeaf SoftBreak = ⊤
+IsLeaf HardBreak = ⊤
+IsLeaf Rule = ⊤
+
+-- The events and ranges side by side, and the events of such pairs.
+abbrev pub zip : List events-Event → List (ℕ × ℕ) → List (events-Event × (ℕ × ℕ))
+zip [] _ = []
+zip (_ ∷ _) [] = []
+zip (e ∷ es) (r ∷ rs) = (e, r) ∷ zip es rs
+
+abbrev pub firsts : List (events-Event × (ℕ × ℕ)) → List events-Event
+firsts [] = []
+firsts (p ∷ ps) = p.0 ∷ firsts ps
+
+-- Every range of the pairs is in the text, at character boundaries.
+abbrev pub FitsPairs : List ℕ → List (events-Event × (ℕ × ℕ)) → Type 0
+FitsPairs _ [] = ⊤
+FitsPairs text (p ∷ rest) = IsRange text p.1.0 p.1.1 × FitsPairs text rest
+
+-- An iterator whose value is a text it keeps and the list of what it has left: it gives the first, and keeps the text.
+mod _ {T A : Type 0} where
+  abbrev pub KeepsFirst : Steps {0} (T × List A) A
+  KeepsFirst before (some x) after = (after.0 ≡ before.0) × (before.1 ≡ x ∷ after.1)
+  KeepsFirst before none after = (after.0 ≡ before.0) × (before.1 ≡ []) × (after.1 ≡ [])
+
+  abbrev pub keeps_first {ℓ} : Remaining (Lifted {ℓ} KeepsFirst)
+  keeps_first = record {
+    at_most = λ it. length it.1;
+    shrinks = λ before x after step _. let it = step.lower in grind auto;
+  }

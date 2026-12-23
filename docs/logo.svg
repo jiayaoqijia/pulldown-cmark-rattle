@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="pulldown-cmark-rattle: a Markdown mark between brackets that nest, and a check mark">
+  <rect width="128" height="128" rx="28" fill="#16213a"/>
+  <g fill="none" stroke="#7fa7ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 46 L16 46 L16 98 L24 98"/>
+    <path d="M104 46 L112 46 L112 98 L104 98"/>
+    <path d="M34 54 L28 54 L28 90 L34 90" opacity="0.6"/>
+    <path d="M94 54 L100 54 L100 90 L94 90" opacity="0.6"/>
+  </g>
+  <path d="M40 86 L40 58 L52 72 L64 58 L64 86" fill="none" stroke="#7fa7ff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M80 58 L80 84 M71 75 L80 86 L89 75" fill="none" stroke="#7fa7ff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M62 30 L72 40 L90 18" fill="none" stroke="#5fe3a1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

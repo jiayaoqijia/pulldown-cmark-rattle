@@ -1,0 +1,887 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The second pass over the text of a paragraph or a heading: code spans, links, emphasis, raw HTML.
+
+use crate::punct::{is_punct, is_ws};
+use crate::refs::{Refs, dest, label};
+use crate::scan;
+use crate::util::{
+    NONE, add, at, decode, decode_before, find, is_alnum, is_alpha, is_ascii_punct, is_space_tab, is_ws_no_nl,
+    push_slice, starts, sub,
+};
+
+pub const TEXT: u8 = 0;
+pub const CODE: u8 = 1;
+pub const HTML: u8 = 2;
+pub const SOFT: u8 = 3;
+pub const HARD: u8 = 4;
+pub const DELIM: u8 = 5;
+pub const LSTART: u8 = 6;
+pub const LEND: u8 = 7;
+
+pub const INLINE: u8 = 0;
+pub const REFERENCE: u8 = 1;
+pub const COLLAPSED: u8 = 2;
+pub const SHORTCUT: u8 = 3;
+pub const AUTOLINK: u8 = 4;
+pub const EMAIL: u8 = 5;
+
+#[derive(Drop)]
+pub struct Item {
+    pub kind: u8,
+    pub text: Vec<u8>,
+    pub s: usize,
+    pub e: usize,
+    // delimiter runs
+    pub ch: u8,
+    pub remaining: usize,
+    /// Emphasis that starts after the run, inner first: 1 or 2 characters, and where it ends.
+    pub opens: Vec<(u8, usize)>,
+    /// Emphasis that ends before the run, inner first.
+    pub closes: Vec<u8>,
+    // links
+    pub image: bool,
+    pub ltype: u8,
+    pub dest: Vec<u8>,
+    pub title: Vec<u8>,
+}
+
+fn item(kind: u8, text: Vec<u8>, s: usize, e: usize) -> Item {
+    Item {
+        kind,
+        text,
+        s,
+        e,
+        ch: 0,
+        remaining: 0,
+        opens: Vec::new(),
+        closes: Vec::new(),
+        image: false,
+        ltype: 0,
+        dest: Vec::new(),
+        title: Vec::new(),
+    }
+}
+
+fn one(b: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(b);
+    v
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Delim {
+    item: usize,
+    ch: u8,
+    can_open: bool,
+    can_close: bool,
+    orig: usize,
+    prev: usize,
+    next: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Bracket {
+    item: usize,
+    image: bool,
+    active: bool,
+    bottom: usize,
+    /// Where its text starts, after `[`.
+    start: usize,
+}
+
+#[derive(Drop)]
+struct P<'a> {
+    c: &'a [u8],
+    refs: &'a Refs,
+    items: Vec<Item>,
+    delims: Vec<Delim>,
+    head: usize,
+    tail: usize,
+    brackets: Vec<Bracket>,
+    no_ref_at: usize,
+}
+
+/// The items of `c[start..]`. With `heading`, a last run of plain text that is only white space is left out.
+pub fn parse(c: &[u8], start: usize, refs: &Refs, heading: bool) -> Vec<Item> {
+    let mut p = P {
+        c,
+        refs,
+        items: Vec::new(),
+        delims: Vec::new(),
+        head: NONE,
+        tail: NONE,
+        brackets: Vec::new(),
+        no_ref_at: NONE,
+    };
+    let e = c.len();
+    let mut i = start;
+    for j in start..e {
+        if !is_ws_no_nl(at(c, j)) {
+            break;
+        }
+        i = j + 1;
+    }
+    let mut plain = i;
+    // each step takes at least one byte
+    for x in 0..e {
+        if x < i {
+            continue;
+        }
+        if i >= e {
+            break;
+        }
+        let b = at(c, i);
+        if b == b'\n' || b == b'\r' {
+            let mut z = i;
+            for _ in plain..i {
+                if z > plain && is_ws_no_nl(at(c, z - 1)) {
+                    z -= 1;
+                } else {
+                    break;
+                }
+            }
+            let hard = sub(i, z) >= 2;
+            p.text(plain, z);
+            let mut n = i + 1;
+            if b == b'\r' && at(c, n) == b'\n' {
+                n = add(n, 1);
+            }
+            p.items.push(item(if hard { HARD } else { SOFT }, Vec::new(), z, n));
+            i = scan::skip_space_tab(c, n, e);
+            plain = i;
+        } else if b == b'\\' {
+            p.text(plain, i);
+            let d = at(c, i + 1);
+            if i + 1 < e && is_ascii_punct(d) {
+                p.items.push(item(TEXT, one(d), i, add(i, 2)));
+                i = add(i, 2);
+            } else if i + 1 < e && (d == b'\n' || d == b'\r') {
+                let mut n = add(i, 2);
+                if d == b'\r' && at(c, n) == b'\n' {
+                    n = add(n, 1);
+                }
+                let mut h = item(HARD, Vec::new(), i, n);
+                h.ch = b'\\';
+                p.items.push(h);
+                i = scan::skip_space_tab(c, n, e);
+            } else {
+                p.items.push(item(TEXT, one(b'\\'), i, i + 1));
+                i += 1;
+            }
+            plain = i;
+        } else if b == b'&' {
+            p.text(plain, i);
+            let mut out = Vec::new();
+            let n = scan::entity(c, i, e, &mut out);
+            if n > 0 {
+                let mut it = item(TEXT, out, i, add(i, n));
+                it.ch = b'&';
+                p.items.push(it);
+                i = add(i, n);
+            } else {
+                p.items.push(item(TEXT, one(b'&'), i, i + 1));
+                i += 1;
+            }
+            plain = i;
+        } else if b == b'`' {
+            p.text(plain, i);
+            i = p.code_span(i);
+            plain = i;
+        } else if b == b'*' || b == b'_' {
+            p.text(plain, i);
+            i = p.delim_run(i);
+            plain = i;
+        } else if b == b'[' {
+            p.text(plain, i);
+            p.open_bracket(i, false);
+            i += 1;
+            plain = i;
+        } else if b == b'!' && i + 1 < e && at(c, i + 1) == b'[' {
+            p.text(plain, i);
+            p.open_bracket(i, true);
+            i = add(i, 2);
+            plain = i;
+        } else if b == b']' {
+            p.text(plain, i);
+            i = p.close_bracket(i);
+            plain = i;
+        } else if b == b'<' {
+            p.text(plain, i);
+            i = p.angle(i);
+            plain = i;
+        } else if b == 0 {
+            p.text(plain, i);
+            let mut r = Vec::new();
+            r.push(0xEF);
+            r.push(0xBF);
+            r.push(0xBD);
+            p.items.push(item(TEXT, r, i, i + 1));
+            i += 1;
+            plain = i;
+        } else {
+            i += 1;
+        }
+    }
+    let mut only_ws = true;
+    for k in plain..e {
+        if !is_ws_no_nl(at(c, k)) {
+            only_ws = false;
+        }
+    }
+    let tail = heading && only_ws && plain < e;
+    if !tail {
+        p.text(plain, e);
+    }
+    p.process_emphasis(NONE);
+    if tail {
+        // As the crate does it: the white space joins what is before it if that is text from the line itself.
+        let keep = match p.items.last() {
+            Some(it) => {
+                it.kind == HTML
+                    || (it.kind == TEXT && it.ch != b'&')
+                    || (it.kind == DELIM && it.remaining > 0)
+                    || (it.kind == LEND && it.ltype == AUTOLINK)
+            }
+            None => false,
+        };
+        if keep {
+            p.text(plain, e);
+        }
+    }
+    // A backslash line break that ends the text of a link, after a run of `*` or `_` in it, is a backslash: the
+    // crate reads the emphasis in a link's text only from such a run on.
+    let mut runs: Vec<bool> = Vec::new();
+    let mut seen = false;
+    let n = p.items.len();
+    for k in 0..n {
+        let (kind, ch, image) = match p.items.get(k) {
+            Some(it) => (it.kind, it.ch, it.image),
+            None => (TEXT, 0, false),
+        };
+        let next_ends = match p.items.get(add(k, 1)) {
+            Some(it) => it.kind == LEND,
+            None => false,
+        };
+        if kind == LSTART {
+            runs.push(seen);
+            seen = false;
+        } else if kind == LEND {
+            seen = match runs.pop() {
+                Some(x) => x,
+                None => false,
+            };
+        } else if kind == DELIM && image {
+            // (`image` marks a run that can open or close)
+            seen = true;
+        } else if kind == HARD && ch == b'\\' && seen && runs.len() > 0 && next_ends {
+            if let Some(it) = p.items.get_mut(k) {
+                it.kind = TEXT;
+                it.text = one(b'\\');
+            }
+        }
+    }
+    let P { c: _, refs: _, items, delims: _, head: _, tail: _, brackets: _, no_ref_at: _ } = p;
+    items
+}
+
+impl<'a> P<'a> {
+    fn text(&mut self, s: usize, e: usize) {
+        if s < e {
+            let mut t = Vec::new();
+            push_slice(&mut t, self.c, s, e);
+            self.items.push(item(TEXT, t, s, e));
+        }
+    }
+
+    fn code_span(&mut self, i: usize) -> usize {
+        let c = self.c;
+        let e = c.len();
+        let open_end = scan::skip_byte(c, i, e, b'`');
+        let n = sub(open_end, i);
+        let mut j = open_end;
+        for x in open_end..e {
+            if x < j {
+                continue;
+            }
+            if at(c, x) == b'`' {
+                let run_end = scan::skip_byte(c, x, e, b'`');
+                let m = sub(run_end, x);
+                if m == n {
+                    // the code span
+                    let mut t = Vec::new();
+                    for k in open_end..x {
+                        let y = at(c, k);
+                        if y == b'\r' || y == b'\n' {
+                            t.push(b' ');
+                        } else {
+                            t.push(y);
+                        }
+                    }
+                    let mut all_space = true;
+                    for q in 0..t.len() {
+                        if at(t.as_slice(), q) != b' ' {
+                            all_space = false;
+                        }
+                    }
+                    let len = t.len();
+                    if len >= 2 && at(t.as_slice(), 0) == b' ' && at(t.as_slice(), len - 1) == b' ' && !all_space {
+                        let mut u = Vec::new();
+                        push_slice(&mut u, t.as_slice(), 1, len - 1);
+                        t = u;
+                    }
+                    self.items.push(item(CODE, t, i, run_end));
+                    return run_end;
+                }
+                j = run_end;
+            } else {
+                j = x + 1;
+            }
+        }
+        let mut t = Vec::new();
+        push_slice(&mut t, c, i, open_end);
+        self.items.push(item(TEXT, t, i, open_end));
+        open_end
+    }
+
+    fn delim_run(&mut self, i: usize) -> usize {
+        let c = self.c;
+        let e = c.len();
+        let ch = at(c, i);
+        let end = scan::skip_byte(c, i, e, ch);
+        let n = sub(end, i);
+        let prev = decode_before(c, i);
+        let next = if end < e { decode(c, end).0 } else { 0x0A };
+        let can_open = if is_ws(next) {
+            false
+        } else if ch == b'*' && !is_punct(next) {
+            true
+        } else {
+            is_ws(prev) || is_punct(prev)
+        };
+        let can_close = if is_ws(prev) {
+            false
+        } else if ch == b'*' && !is_punct(prev) {
+            true
+        } else {
+            is_ws(next) || is_punct(next)
+        };
+        let mut t = Vec::new();
+        push_slice(&mut t, c, i, end);
+        let mut it = item(DELIM, t, i, end);
+        it.ch = ch;
+        it.remaining = n;
+        it.image = can_open || can_close;
+        let idx = self.items.len();
+        self.items.push(it);
+        if can_open || can_close {
+            let d = self.delims.len();
+            let tail = self.tail;
+            self.delims.push(Delim { item: idx, ch, can_open, can_close, orig: n, prev: tail, next: NONE });
+            if tail != NONE {
+                if let Some(x) = self.delims.get_mut(tail) {
+                    x.next = d;
+                }
+            } else {
+                self.head = d;
+            }
+            self.tail = d;
+        }
+        end
+    }
+
+    fn open_bracket(&mut self, i: usize, image: bool) {
+        let len: usize = if image { 2 } else { 1 };
+        let mut t = Vec::new();
+        push_slice(&mut t, self.c, i, add(i, len));
+        let idx = self.items.len();
+        self.items.push(item(TEXT, t, i, add(i, len)));
+        let bottom = self.tail;
+        self.brackets.push(Bracket { item: idx, image, active: true, bottom, start: add(i, len) });
+    }
+
+    /// The text of `[` at `top.start - 1` up to `]` at `i`, as a label key, if that is a label.
+    fn own_label(&self, top: &Bracket, i: usize) -> Option<Vec<u8>> {
+        let l = label(self.c, top.start);
+        if l.end == add(i, 1) { Some(l.key) } else { None }
+    }
+
+    fn close_bracket(&mut self, i: usize) -> usize {
+        let c = self.c;
+        let could_be_ref = self.no_ref_at != i;
+        if self.no_ref_at == i {
+            self.no_ref_at = NONE;
+        }
+        let top = match self.brackets.pop() {
+            None => {
+                self.items.push(item(TEXT, one(b']'), i, add(i, 1)));
+                return add(i, 1);
+            }
+            Some(b) => b,
+        };
+        if !top.active {
+            self.items.push(item(TEXT, one(b']'), i, add(i, 1)));
+            return add(i, 1);
+        }
+        // an inline link
+        let (end, dest, title) = self.inline_link(add(i, 1));
+        if end != NONE {
+            self.make_link(&top, end, INLINE, dest, title);
+            return end;
+        }
+        // a reference; as in the crate, a label may also start with an escaped `[`
+        let after = if add(i, 2) < c.len() && at(c, add(i, 1)) == b'\\' && at(c, add(i, 2)) == b'[' {
+            add(i, 2)
+        } else {
+            add(i, 1)
+        };
+        let mut key: Option<Vec<u8>> = None;
+        let mut end = after;
+        let mut ltype = SHORTCUT;
+        if add(after, 1) < c.len() && at(c, after) == b'[' && at(c, add(after, 1)) == b']' {
+            if could_be_ref {
+                key = self.own_label(&top, i);
+                if key.is_some() {
+                    end = add(after, 2);
+                    ltype = COLLAPSED;
+                }
+            }
+        } else if after < c.len() && at(c, after) == b'[' {
+            let l = label(c, add(after, 1));
+            if l.end != 0 {
+                self.no_ref_at = l.end - 1;
+                key = Some(l.key);
+                end = l.end;
+                ltype = REFERENCE;
+            } else if could_be_ref {
+                key = self.own_label(&top, i);
+            }
+        } else if could_be_ref {
+            key = self.own_label(&top, i);
+        }
+        if let Some(k) = key {
+            let found = match self.refs.defs.get(self.refs.get(k.as_slice())) {
+                Some(d) => Some((d.dest.clone(), d.title.clone())),
+                None => None,
+            };
+            if let Some((dest, title)) = found {
+                if ltype == REFERENCE {
+                    self.no_ref_at = NONE;
+                }
+                self.make_link(&top, end, ltype, dest, title);
+                return end;
+            }
+        }
+        self.items.push(item(TEXT, one(b']'), i, add(i, 1)));
+        add(i, 1)
+    }
+
+    fn make_link(&mut self, top: &Bracket, end: usize, ltype: u8, dest: Vec<u8>, title: Vec<u8>) {
+        let mut s: usize = 0;
+        if let Some(x) = self.items.get_mut(top.item) {
+            s = x.s;
+            x.kind = LSTART;
+            x.image = top.image;
+            x.ltype = ltype;
+            x.dest = dest;
+            x.title = title;
+            x.e = end;
+        }
+        let mut close = item(LEND, Vec::new(), s, end);
+        close.image = top.image;
+        self.items.push(close);
+        self.process_emphasis(top.bottom);
+        if !top.image {
+            for b in self.brackets.as_mut_slice() {
+                if !b.image {
+                    b.active = false;
+                }
+            }
+        }
+    }
+
+    /// `(dest "title")` at `i`: where it ends, or `NONE`.
+    fn inline_link(&self, i: usize) -> (usize, Vec<u8>, Vec<u8>) {
+        let c = self.c;
+        if i >= c.len() || at(c, i) != b'(' {
+            return (NONE, Vec::new(), Vec::new());
+        }
+        let k = separator(c, i + 1);
+        let d = dest(c, k);
+        if d.end == NONE {
+            return (NONE, Vec::new(), Vec::new());
+        }
+        let link = scan::unescape(c, d.start, d.stop);
+        let mut k = separator(c, d.end);
+        let mut title = Vec::new();
+        let (te, t) = link_title(c, k);
+        if te != NONE {
+            title = t;
+            k = separator(c, te);
+        }
+        if k >= c.len() || at(c, k) != b')' {
+            return (NONE, Vec::new(), Vec::new());
+        }
+        (k + 1, link, title)
+    }
+
+    fn angle(&mut self, i: usize) -> usize {
+        let c = self.c;
+        let e = c.len();
+        let u = scan_uri(c, add(i, 1));
+        if u != NONE {
+            let mut t = Vec::new();
+            push_slice(&mut t, c, add(i, 1), u);
+            self.autolink(i, add(u, 1), t, AUTOLINK);
+            return add(u, 1);
+        }
+        let m = scan_email(c, add(i, 1));
+        if m != NONE {
+            let mut t = Vec::new();
+            push_slice(&mut t, c, add(i, 1), m);
+            self.autolink(i, add(m, 1), t, EMAIL);
+            return add(m, 1);
+        }
+        let mut n = scan::html_tag(c, i, e, true);
+        if n == 0 {
+            n = html_other(c, i);
+        }
+        if n > 0 {
+            let mut t = Vec::new();
+            push_slice(&mut t, c, i, add(i, n));
+            self.items.push(item(HTML, t, i, add(i, n)));
+            return add(i, n);
+        }
+        self.items.push(item(TEXT, one(b'<'), i, add(i, 1)));
+        add(i, 1)
+    }
+
+    fn autolink(&mut self, s: usize, e: usize, t: Vec<u8>, ltype: u8) {
+        let mut open = item(LSTART, Vec::new(), s, e);
+        open.ltype = ltype;
+        open.dest = t.clone();
+        self.items.push(open);
+        self.items.push(item(TEXT, t, add(s, 1), sub(e, 1)));
+        let mut close = item(LEND, Vec::new(), s, e);
+        close.ltype = ltype;
+        self.items.push(close);
+    }
+
+    fn delim(&self, d: usize) -> Delim {
+        match self.delims.get(d) {
+            Some(x) => *x,
+            None => Delim { item: NONE, ch: 0, can_open: false, can_close: false, orig: 0, prev: NONE, next: NONE },
+        }
+    }
+
+    fn remaining(&self, k: usize) -> usize {
+        match self.items.get(k) {
+            Some(x) => x.remaining,
+            None => 0,
+        }
+    }
+
+    fn unlink(&mut self, d: usize) {
+        let x = self.delim(d);
+        if x.prev != NONE {
+            if let Some(y) = self.delims.get_mut(x.prev) {
+                y.next = x.next;
+            }
+        } else {
+            self.head = x.next;
+        }
+        if x.next != NONE {
+            if let Some(y) = self.delims.get_mut(x.next) {
+                y.prev = x.prev;
+            }
+        } else {
+            self.tail = x.prev;
+        }
+    }
+
+    fn process_emphasis(&mut self, bottom: usize) {
+        let mut ob = [bottom; 12];
+        let mut closer = if bottom == NONE { self.head } else { self.delim(bottom).next };
+        // each step moves the closer on, or takes from the run that it is
+        for _ in 0..add(self.delims.len(), self.c.len()) {
+            if closer == NONE {
+                break;
+            }
+            let cl = closer;
+            let cd = self.delim(cl);
+            if !cd.can_close {
+                closer = cd.next;
+                continue;
+            }
+            let ch = cd.ch;
+            let slot = (if ch == b'*' { 0 } else { 6 }) + (if cd.can_open { 3 } else { 0 }) + cd.orig % 3;
+            let floor = if slot < 12 { ob[slot] } else { NONE };
+            let mut opener = cd.prev;
+            let mut found = false;
+            for _ in 0..self.delims.len() {
+                if opener == NONE || opener == bottom || opener == floor {
+                    break;
+                }
+                let od = self.delim(opener);
+                if od.can_open && od.ch == ch {
+                    let odd = (cd.can_open || od.can_close) && cd.orig % 3 != 0 && add(od.orig, cd.orig) % 3 == 0;
+                    if !odd {
+                        found = true;
+                        break;
+                    }
+                }
+                opener = od.prev;
+            }
+            if found {
+                let o = opener;
+                let od = self.delim(o);
+                let oi = od.item;
+                let ci = cd.item;
+                let use_n: usize = if self.remaining(oi) >= 2 && self.remaining(ci) >= 2 { 2 } else { 1 };
+                let mut end: usize = 0;
+                if let Some(x) = self.items.get_mut(ci) {
+                    x.remaining = sub(x.remaining, use_n);
+                    end = add(x.s, use_n);
+                    x.closes.push(use_n as u8);
+                }
+                if let Some(x) = self.items.get_mut(oi) {
+                    x.remaining = sub(x.remaining, use_n);
+                    x.opens.push((use_n as u8, end));
+                }
+                // the runs between them are text
+                let mut m = od.next;
+                for _ in 0..self.delims.len() {
+                    if m == cl || m == NONE {
+                        break;
+                    }
+                    let nx = self.delim(m).next;
+                    self.unlink(m);
+                    m = nx;
+                }
+                if self.remaining(oi) == 0 {
+                    self.unlink(o);
+                }
+                if self.remaining(ci) == 0 {
+                    let nx = self.delim(cl).next;
+                    self.unlink(cl);
+                    closer = nx;
+                }
+            } else {
+                if slot < 12 {
+                    ob[slot] = cd.prev;
+                }
+                let nx = cd.next;
+                if !cd.can_open {
+                    self.unlink(cl);
+                }
+                closer = nx;
+            }
+        }
+        // the runs above the bottom are done
+        if bottom == NONE {
+            self.head = NONE;
+            self.tail = NONE;
+        } else {
+            if let Some(x) = self.delims.get_mut(bottom) {
+                x.next = NONE;
+            }
+            self.tail = bottom;
+        }
+    }
+}
+
+fn is_ws_skip(d: u8) -> bool {
+    d == b' ' || d == b'\t' || d == 0x0b || d == 0x0c
+}
+
+fn separator(c: &[u8], i: usize) -> usize {
+    let mut k = i;
+    for j in i..c.len() {
+        if !is_ws_skip(at(c, j)) {
+            break;
+        }
+        k = j + 1;
+    }
+    let d = at(c, k);
+    if k < c.len() && (d == b'\n' || d == b'\r') {
+        if d == b'\r' && at(c, k + 1) == b'\n' {
+            k += 1;
+        }
+        k = add(k, 1);
+    }
+    for j in k..c.len() {
+        if !is_ws_skip(at(c, j)) {
+            break;
+        }
+        k = j + 1;
+    }
+    k
+}
+
+/// A title of an inline link at `i`: where it ends and its text, or `NONE`.
+fn link_title(c: &[u8], i: usize) -> (usize, Vec<u8>) {
+    let open = at(c, i);
+    if i >= c.len() || (open != b'"' && open != b'\'' && open != b'(') {
+        return (NONE, Vec::new());
+    }
+    let close = if open == b'(' { b')' } else { open };
+    let mut t = Vec::new();
+    let mut skip = i + 1;
+    for k in i + 1..c.len() {
+        if k < skip {
+            continue;
+        }
+        let b = at(c, k);
+        if b == close {
+            return (k + 1, t);
+        }
+        if b == open {
+            return (NONE, Vec::new());
+        }
+        if b == b'&' {
+            let n = scan::entity(c, k, c.len(), &mut t);
+            if n > 0 {
+                skip = add(k, n);
+                continue;
+            }
+        }
+        if b == b'\\' && k + 1 < c.len() && is_ascii_punct(at(c, k + 1)) {
+            t.push(at(c, k + 1));
+            skip = k + 2;
+            continue;
+        }
+        if b != b'\r' {
+            t.push(b);
+        }
+        skip = k + 1;
+    }
+    (NONE, Vec::new())
+}
+
+/// An absolute URI after `<` at `i`: where its `>` is, or `NONE`.
+fn scan_uri(c: &[u8], i: usize) -> usize {
+    if !(i < c.len() && is_alpha(at(c, i))) {
+        return NONE;
+    }
+    let mut k = c.len();
+    let mut colon = false;
+    for j in i + 1..c.len() {
+        let b = at(c, j);
+        if is_alnum(b) || b == b'.' || b == b'-' || b == b'+' {
+            continue;
+        }
+        if b == b':' {
+            colon = true;
+            k = j + 1;
+            break;
+        }
+        return NONE;
+    }
+    let len = sub(k, i);
+    if !colon || len < 3 || len > 33 {
+        return NONE;
+    }
+    for j in k..c.len() {
+        let b = at(c, j);
+        if b == b'>' {
+            return j;
+        }
+        if b <= b' ' || b == b'<' {
+            return NONE;
+        }
+    }
+    NONE
+}
+
+fn is_email_punct(b: u8) -> bool {
+    b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*'
+        || b == b'+' || b == b'/' || b == b'=' || b == b'?' || b == b'^' || b == b'_' || b == b'`' || b == b'{'
+        || b == b'|' || b == b'}' || b == b'~' || b == b'-'
+}
+
+fn scan_email(c: &[u8], i: usize) -> usize {
+    let mut k = c.len();
+    let mut at_sign = false;
+    for j in i..c.len() {
+        let b = at(c, j);
+        if is_alnum(b) || is_email_punct(b) {
+            continue;
+        }
+        if b == b'@' && j > i {
+            at_sign = true;
+            k = j + 1;
+            break;
+        }
+        return NONE;
+    }
+    if !at_sign {
+        return NONE;
+    }
+    // each label takes at least one byte and its dot
+    for _ in 0..c.len() {
+        let s = k;
+        let mut fresh = true;
+        for j in s..c.len() {
+            let b = at(c, j);
+            if is_alnum(b) {
+            } else if b == b'-' {
+                if fresh {
+                    return NONE;
+                }
+            } else {
+                break;
+            }
+            fresh = false;
+            k = j + 1;
+        }
+        if k == s || sub(k, s) > 63 || at(c, sub(k, 1)) == b'-' {
+            return NONE;
+        }
+        if k >= c.len() || at(c, k) != b'.' {
+            break;
+        }
+        k += 1;
+    }
+    if k >= c.len() || at(c, k) != b'>' {
+        return NONE;
+    }
+    k
+}
+
+/// A comment, a processing instruction, a declaration or a CDATA section at `i` (at `<`): its length, or 0.
+fn html_other(c: &[u8], i: usize) -> usize {
+    let e = c.len();
+    if at(c, add(i, 1)) == b'!' {
+        let k = add(i, 2);
+        let b = at(c, k);
+        if b == b'-' && add(k, 1) < e && at(c, add(k, 1)) == b'-' {
+            let f = find(c, k, e, b"-->");
+            return if f == NONE { 0 } else { sub(add(f, 3), i) };
+        }
+        if starts(c, k, b"[CDATA[") {
+            let mut j = e;
+            for x in add(k, 7)..e {
+                if at(c, x) == b']' {
+                    j = x;
+                    break;
+                }
+            }
+            let close = scan::skip_byte(c, j, e, b']');
+            if close == j || close >= e || at(c, close) != b'>' {
+                return 0;
+            }
+            return sub(close + 1, i);
+        }
+        if k < e && is_alpha(b) {
+            let f = find(c, k, e, b">");
+            return if f == NONE { 0 } else { sub(add(f, 1), i) };
+        }
+        return 0;
+    }
+    if add(i, 1) < e && at(c, add(i, 1)) == b'?' {
+        let f = find(c, add(i, 2), e, b"?>");
+        return if f == NONE { 0 } else { sub(add(f, 2), i) };
+    }
+    0
+}

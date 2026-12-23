@@ -1,0 +1,95 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pulldown_cmark.crate.given use events-impl-Emitter-a-finish-given, inlines-given, lines-given, parse-given
+from Rattle.pulldown_cmark.crate.given use
+    scan-blank_len-given, scan-has_byte-given, scan-run_len-given, scan-thematic_break-given
+from Rattle.pulldown_cmark.specs.Rules use blanks, count, has, only, run
+from RattleGenerated.Prelude use ⊤, ◌-◌, length, ◌+◌, ◌≡◌, ◌≤◌, ◌++◌, true, []
+from Rattle.pulldown_cmark.crate.given use
+    html-escape_href-given, html-escape_html-given, html-first_space-given, html-push_all-given
+from Rattle.pulldown_cmark.specs.Writer use before_space, escape, go, piece, piece_href
+from Rattle.core.specs.Text.Str use IsBoundary
+from native.List use drop, take
+use Rattle.pulldown_cmark.crate.given as given
+
+abbrev pub events-impl-Emitter-a-finish {𝓁} : events-impl-Emitter-a-finish-given {𝓁, _}
+events-impl-Emitter-a-finish = record {
+  loop-self = λ now. (now.self.text.now ≡ now.args.self.text.now)
+      × (length now.self.stack + now.for-counter ≡ now.for-end);
+}
+
+abbrev pub html-escape_href {𝓁} : html-escape_href-given {𝓁, _}
+html-escape_href = record {
+  loop-c = λ now.
+      now.out.old ++ escape piece_href now.c-iterator ≡ now.args.out.old ++ escape piece_href now.args.s.now;
+}
+
+abbrev pub html-escape_html {𝓁} : html-escape_html-given {𝓁, _}
+html-escape_html = record {
+  loop-i = λ now. (now.mark ≤ now.i) × (now.i ≤ length now.args.s.now) × IsBoundary now.args.s.now now.mark
+      × (now.out.old ++ drop now.mark (take now.i now.args.s.now)
+          ≡ now.args.out.old ++ escape (piece now.body) (take now.i now.args.s.now));
+}
+
+abbrev pub html-first_space {𝓁} : html-first_space-given {𝓁, _}
+html-first_space = record {
+  loop-i = λ now. (now.i ≤ length now.b.now) × (before_space (take now.i now.b.now) ≡ take now.i now.b.now);
+}
+
+abbrev pub html-push_all {𝓁} : html-push_all-given {𝓁, _}
+html-push_all = record {
+  loop-event = λ now. now.out.old ++ go now.raw now.w.nl now.w.depth now.w.title now.event-iterator
+      ≡ now.args.out.old ++ go now.raw true 0 [] now.args.events.now;
+}
+
+abbrev pub html-push_number-size {𝓁} : given.html-push_number-size-type {𝓁}
+html-push_number-size out n = n
+
+abbrev pub inlines {𝓁} : inlines-given {𝓁, _}
+inlines = record {
+  loop-it = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
+  loop-n = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
+  loop-j = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
+  loop-it-then-remaining-gt0 = λ now. ⊤;
+  loop-it-then-remaining-gt0-measure = λ now. now.for-end - now.for-counter;
+}
+
+abbrev pub lines {𝓁} : lines-given {𝓁, _}
+lines = record {
+  loop-l = λ now. now.em.old.text.now ≡ now.args.em.old.text.now;
+  loop-v = λ now. ⊤;
+  loop-v-measure = λ now. now.for-end - now.for-counter;
+}
+
+abbrev pub parse {𝓁} : parse-given {𝓁, _}
+parse = record {
+  loop-stack = λ now. now.em.text.now ≡ now.args.text.now;
+}
+
+abbrev pub scan-run_len {𝓁} : scan-run_len-given {𝓁, _}
+scan-run_len = record {
+  loop-x = λ now. (now.n + run now.c now.x-iterator ≡ run now.c now.l.now)
+      × (now.n + length now.x-iterator ≡ length now.l.now);
+}
+
+abbrev pub scan-blank_len {𝓁} : scan-blank_len-given {𝓁, _}
+scan-blank_len = record {
+  loop-x = λ now. (now.n + blanks now.x-iterator ≡ blanks now.l.now)
+      × (now.n + length now.x-iterator ≡ length now.l.now);
+}
+
+abbrev pub scan-has_byte {𝓁} : scan-has_byte-given {𝓁, _}
+scan-has_byte = record {
+  loop-x = λ now. has now.c now.x-iterator ≡ has now.c now.l.now;
+}
+
+abbrev pub scan-thematic_break {𝓁} : scan-thematic_break-given {𝓁, _}
+scan-thematic_break = record {
+  loop-x = λ now. (only now.c now.x-iterator ≡ only now.c now.line.now)
+      × (now.n + count now.c now.x-iterator ≡ count now.c now.line.now)
+      × (now.n + length now.x-iterator ≤ length now.line.now);
+}

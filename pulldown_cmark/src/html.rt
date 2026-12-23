@@ -1,0 +1,388 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The HTML writer of pulldown-cmark, for the tags of CommonMark. Each function writes what `specs/Html.antt` says.
+
+use crate::events::{Event, Tag, TagEnd};
+
+ghost {
+    from Rattle.pulldown_cmark.specs.Writer use
+        after_write, before_space, code_open, end_tag, ends_line, escape, flush, go, hex, href_safe, html,
+        html_escaped, image_end, level, line, piece, piece_href, special, start_tag, title_part, write
+};
+ghost { from Rattle.core.specs.Numbers.Decimal use of_natural };
+ghost { from native.List use get_or, take };
+
+/// Whether a byte stays as it is in a link's destination.
+fn is_href_safe(c: u8) -> bool
+    ensures { result ≡ href_safe c }
+{
+    c == 33 || (35 <= c && c <= 37) || (40 <= c && c <= 59) || c == 61 || (63 <= c && c <= 90) || c == 94
+        || c == 95 || (97 <= c && c <= 122) || c == 126
+}
+
+/// A hexadecimal digit, in capitals.
+fn hex_digit(d: u8) -> char
+    requires { d < 16 }
+    ensures { result ≡ hex d }
+{
+    if d < 10 { (48 + d) as char } else { (55 + d) as char }
+}
+
+/// A link's destination, as an attribute.
+pub fn escape_href(out: &mut String, s: &str)
+    ensures { out.new ≡ out.old ++ escape piece_href s.now }
+{
+    let b = s.as_bytes();
+    for &c in b {
+        if is_href_safe(c) {
+            out.push(c as char);
+        } else if c == b'&' {
+            out.push_str("&amp;");
+        } else if c == b'\'' {
+            out.push_str("&#x27;");
+        } else {
+            out.push('%');
+            out.push(hex_digit(c / 16));
+            out.push(hex_digit(c % 16));
+        }
+    }
+}
+
+/// What a byte becomes, if it is not itself.
+fn replacement(c: u8, body: bool) -> &'static str
+    ensures { result.now ≡ cond (special body c) (piece body c) [] }
+{
+    if c == b'&' {
+        "&amp;"
+    } else if c == b'<' {
+        "&lt;"
+    } else if c == b'>' {
+        "&gt;"
+    } else if !body && c == b'"' {
+        "&quot;"
+    } else if !body && c == b'\'' {
+        "&#39;"
+    } else {
+        ""
+    }
+}
+
+/// Text with `&`, `<` and `>` as entities, and in an attribute also `"` and `'`.
+pub fn escape_html(out: &mut String, s: &str, body: bool)
+    ensures { out.new ≡ out.old ++ escape (piece body) s.now }
+{
+    let b = s.as_bytes();
+    let mut mark = 0;
+    for i in 0..b.len() {
+        let rep = replacement(b[i], body);
+        if rep.len() > 0 {
+            out.push_str(&s[mark..i]);
+            out.push_str(rep);
+            mark = i + 1;
+        }
+    }
+    out.push_str(&s[mark..]);
+}
+
+/// Whether a text ends a line.
+fn ends_with_newline(s: &str) -> bool
+    ensures { result ≡ ends_line s.now }
+{
+    let b = s.as_bytes();
+    b.len() > 0 && b[b.len() - 1] == b'\n'
+}
+
+/// The number of an ordered list's first item.
+fn push_number(out: &mut String, n: u64)
+    ensures { out.new ≡ out.old ++ of_natural n }
+{
+    if n >= 10 {
+        push_number(out, n / 10);
+    }
+    out.push((48 + (n % 10) as u8) as char);
+}
+
+fn level_text(l: u8) -> &'static str
+    ensures { result.now ≡ level l }
+{
+    if l == 1 {
+        "1"
+    } else if l == 2 {
+        "2"
+    } else if l == 3 {
+        "3"
+    } else if l == 4 {
+        "4"
+    } else if l == 5 {
+        "5"
+    } else {
+        "6"
+    }
+}
+
+/// Where the first space is, or the length.
+fn first_space(b: &[u8]) -> usize
+    ensures { take result b.now ≡ before_space b.now }
+    ensures place { (result ≡ length b.now) ⊎ (get_or b.now result 0 ≡ 32) }
+    ensures fits { result ≤ length b.now }
+{
+    for i in 0..b.len() {
+        if b[i] == b' ' {
+            return i;
+        }
+    }
+    b.len()
+}
+
+/// How a code block starts.
+fn push_code_open(out: &mut String, info: &Option<String>)
+    ensures { out.new ≡ out.old ++ code_open info.now }
+{
+    match info {
+        Some(info) => {
+            let k = first_space(info.as_bytes());
+            if k == 0 {
+                out.push_str("<pre><code>");
+            } else {
+                out.push_str("<pre><code class=\"language-");
+                escape_html(out, &info[..k], false);
+                out.push_str("\">");
+            }
+        }
+        None => out.push_str("<pre><code>"),
+    }
+}
+
+/// `" title="…` if there is a title.
+fn push_title(out: &mut String, title: &str)
+    ensures { out.new ≡ out.old ++ title_part title.now }
+{
+    if title.len() > 0 {
+        out.push_str("\" title=\"");
+        escape_html(out, title, false);
+    }
+}
+
+/// What a start writes; whether the output then ends a line.
+fn push_start(out: &mut String, nl: bool, tag: &Tag) -> bool
+    ensures { (out.new ≡ out.old ++ (start_tag nl tag.now).0) × (result ≡ (start_tag nl tag.now).1) }
+{
+    match tag {
+        Tag::Paragraph => {
+            out.push_str(if nl { "<p>" } else { "\n<p>" });
+            false
+        }
+        Tag::Heading(l) => {
+            if !nl {
+                out.push_str("\n");
+            }
+            out.push_str("<h");
+            out.push_str(level_text(*l));
+            out.push_str(">");
+            false
+        }
+        Tag::BlockQuote => {
+            out.push_str(if nl { "<blockquote>\n" } else { "\n<blockquote>\n" });
+            true
+        }
+        Tag::CodeBlock(info) => {
+            if !nl {
+                out.push_str("\n");
+            }
+            push_code_open(out, info);
+            false
+        }
+        Tag::HtmlBlock => nl,
+        Tag::List(None) => {
+            out.push_str(if nl { "<ul>\n" } else { "\n<ul>\n" });
+            true
+        }
+        Tag::List(Some(n)) => {
+            if !nl {
+                out.push_str("\n");
+            }
+            if *n == 1 {
+                out.push_str("<ol>\n");
+            } else {
+                out.push_str("<ol start=\"");
+                push_number(out, *n);
+                out.push_str("\">\n");
+            }
+            true
+        }
+        Tag::Item => {
+            out.push_str(if nl { "<li>" } else { "\n<li>" });
+            false
+        }
+        Tag::Emphasis => {
+            out.push_str("<em>");
+            false
+        }
+        Tag::Strong => {
+            out.push_str("<strong>");
+            false
+        }
+        Tag::Link(kind, dest, title) => {
+            out.push_str(if *kind == 5 { "<a href=\"mailto:" } else { "<a href=\"" });
+            escape_href(out, dest);
+            push_title(out, title);
+            out.push_str("\">");
+            false
+        }
+        Tag::Image(_, dest, _) => {
+            out.push_str("<img src=\"");
+            escape_href(out, dest);
+            out.push_str("\" alt=\"");
+            false
+        }
+    }
+}
+
+/// What an end writes; whether the output then ends a line.
+fn push_end(out: &mut String, nl: bool, tag: TagEnd) -> bool
+    ensures { (out.new ≡ out.old ++ (end_tag nl tag).0) × (result ≡ (end_tag nl tag).1) }
+{
+    match tag {
+        TagEnd::Paragraph => out.push_str("</p>\n"),
+        TagEnd::Heading(l) => {
+            out.push_str("</h");
+            out.push_str(level_text(l));
+            out.push_str(">\n");
+        }
+        TagEnd::BlockQuote => out.push_str("</blockquote>\n"),
+        TagEnd::CodeBlock => out.push_str("</code></pre>\n"),
+        TagEnd::HtmlBlock => return nl,
+        TagEnd::List(true) => out.push_str("</ol>\n"),
+        TagEnd::List(false) => out.push_str("</ul>\n"),
+        TagEnd::Item => out.push_str("</li>\n"),
+        TagEnd::Emphasis => {
+            out.push_str("</em>");
+            return false;
+        }
+        TagEnd::Strong => {
+            out.push_str("</strong>");
+            return false;
+        }
+        TagEnd::Link => {
+            out.push_str("</a>");
+            return false;
+        }
+        TagEnd::Image => return nl,
+    }
+    true
+}
+
+/// What the writer remembers between events.
+#[derive(Drop)]
+struct Writer {
+    /// Whether the output ends a line.
+    nl: bool,
+    /// How deep the writer is in the text of an image, or 0.
+    depth: usize,
+    /// The title of that image.
+    title: String,
+}
+
+/// One event.
+fn push_event(out: &mut String, w: &mut Writer, event: &Event, raw: bool)
+    ensures {
+        let r = write raw w.old.nl w.old.depth w.old.title event.now in
+        (out.new ≡ out.old ++ r.0) × (w.new.nl ≡ r.1) × (w.new.depth ≡ r.2) × (w.new.title ≡ r.3)
+    }
+{
+    if w.depth == 0 {
+        match event {
+            Event::Start(tag) => {
+                w.nl = push_start(out, w.nl, tag);
+                if let Tag::Image(_, _, title) = tag {
+                    w.depth = 1;
+                    w.title = title.clone();
+                }
+            }
+            Event::End(tag) => w.nl = push_end(out, w.nl, *tag),
+            Event::Text(t) => {
+                escape_html(out, t, true);
+                w.nl = ends_with_newline(t);
+            }
+            Event::Code(t) => {
+                out.push_str("<code>");
+                escape_html(out, t, true);
+                out.push_str("</code>");
+                w.nl = false;
+            }
+            Event::Html(t) | Event::InlineHtml(t) => {
+                if raw {
+                    out.push_str(t);
+                    if t.len() > 0 {
+                        w.nl = ends_with_newline(t);
+                    }
+                } else {
+                    escape_html(out, t, true);
+                    w.nl = ends_with_newline(t);
+                }
+            }
+            Event::SoftBreak => {
+                out.push_str("\n");
+                w.nl = true;
+            }
+            Event::HardBreak => {
+                out.push_str("<br />\n");
+                w.nl = true;
+            }
+            Event::Rule => {
+                out.push_str(if w.nl { "<hr />\n" } else { "\n<hr />\n" });
+                w.nl = true;
+            }
+        }
+    } else {
+        match event {
+            Event::Start(_) => w.depth = w.depth.saturating_add(1),
+            Event::End(_) => {
+                if w.depth == 1 {
+                    push_title(out, &w.title);
+                    out.push_str("\" />");
+                    w.nl = false;
+                }
+                w.depth -= 1;
+            }
+            Event::Html(_) => {}
+            Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) => {
+                escape_html(out, t, false);
+                w.nl = ends_with_newline(t);
+            }
+            Event::SoftBreak | Event::HardBreak | Event::Rule => {
+                out.push_str(" ");
+                w.nl = false;
+            }
+        }
+    }
+}
+
+fn push_all(out: &mut String, events: &[Event], raw: bool)
+    ensures { out.new ≡ out.old ++ go raw true 0 [] events.now }
+{
+    let mut w = Writer { nl: true, depth: 0, title: String::new() };
+    for event in events {
+        push_event(out, &mut w, event, raw);
+    }
+    if w.depth > 0 {
+        push_title(out, &w.title);
+        out.push_str("\" />");
+    }
+}
+
+/// Writes the HTML of the events, as pulldown-cmark's `html::push_html` does.
+pub fn push_html(out: &mut String, events: &[Event])
+    ensures { out.new ≡ out.old ++ html events.now }
+{
+    push_all(out, events, true);
+}
+
+/// The same, with the HTML in the events written as escaped text, so that no `<`, `&` or `"` of the input becomes
+/// markup.
+pub fn push_html_escaped(out: &mut String, events: &[Event])
+    ensures { out.new ≡ out.old ++ html_escaped events.now }
+{
+    push_all(out, events, false);
+}

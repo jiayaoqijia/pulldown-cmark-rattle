@@ -1,0 +1,187 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Events, and the one place that makes them. A start is closed only by the end of its own tag, and each event
+//! has a range of the text that starts and ends at characters.
+
+ghost { from Rattle.core.specs.Text.Str use IsRange };
+ghost { from Rattle.pulldown_cmark.types use Start };
+
+/// What a start event opens.
+#[derive(Drop)]
+pub enum Tag {
+    Paragraph,
+    Heading(u8),
+    BlockQuote,
+    /// `None` for an indented code block, else the info string of the fence.
+    CodeBlock(Option<String>),
+    HtmlBlock,
+    /// The number of the first item of an ordered list.
+    List(Option<u64>),
+    Item,
+    Emphasis,
+    Strong,
+    /// The kind of link (see `inline`), its destination and its title.
+    Link(u8, String, String),
+    Image(u8, String, String),
+}
+
+/// What an end event closes.
+#[derive(Clone, Copy, Drop)]
+pub enum TagEnd {
+    Paragraph,
+    Heading(u8),
+    BlockQuote,
+    CodeBlock,
+    HtmlBlock,
+    /// Whether the list is ordered.
+    List(bool),
+    Item,
+    Emphasis,
+    Strong,
+    Link,
+    Image,
+}
+
+#[derive(Drop)]
+pub enum Event {
+    Start(Tag),
+    End(TagEnd),
+    Text(String),
+    Code(String),
+    Html(String),
+    InlineHtml(String),
+    SoftBreak,
+    HardBreak,
+    Rule,
+}
+
+/// The end of a tag.
+pub fn end_of(tag: &Tag) -> TagEnd
+    ensures { result ≡ specs.end_of tag.now }
+{
+    match tag {
+        Tag::Paragraph => TagEnd::Paragraph,
+        Tag::Heading(level) => TagEnd::Heading(*level),
+        Tag::BlockQuote => TagEnd::BlockQuote,
+        Tag::CodeBlock(_) => TagEnd::CodeBlock,
+        Tag::HtmlBlock => TagEnd::HtmlBlock,
+        Tag::List(start) => TagEnd::List(start.is_some()),
+        Tag::Item => TagEnd::Item,
+        Tag::Emphasis => TagEnd::Emphasis,
+        Tag::Strong => TagEnd::Strong,
+        Tag::Link(..) => TagEnd::Link,
+        Tag::Image(..) => TagEnd::Image,
+    }
+}
+
+/// The events made so far, the tags still open, and their ranges.
+#[derive(Drop)]
+pub struct Emitter<'a> {
+    text: &'a str,
+    events: Vec<Event>,
+    ranges: Vec<(usize, usize)>,
+    stack: Vec<(TagEnd, usize, usize)>,
+    bad: usize,
+    ghost nested: { specs.run (Some []) events ≡ Some (specs.ends stack) },
+    ghost fit: { specs.Fits text.now ranges × specs.FitsOpen text.now stack },
+    ghost paired: { length events ≡ length ranges },
+}
+
+/// What the parser gives: events, the range of each, and how many ranges did not fit and became (0, 0).
+#[derive(Drop)]
+pub struct Parsed {
+    pub events: Vec<Event>,
+    pub ranges: Vec<(usize, usize)>,
+    pub bad: usize,
+}
+
+impl<'a> Emitter<'a> {
+    pub fn new(text: &'a str) -> Emitter<'a>
+        ensures { result.text.now ≡ text.now }
+        ensures empty { (result.events ≡ []) × (result.stack ≡ []) }
+    {
+        Emitter { text, events: Vec::new(), ranges: Vec::new(), stack: Vec::new(), bad: 0 }
+    }
+
+    /// A range of the text: itself if it is one, else the empty range at 0.
+    fn fit(&mut self, s: usize, e: usize) -> (usize, usize)
+        ensures { IsRange self.old.text.now result.0 result.1 }
+        ensures same { self.new.text.now ≡ self.old.text.now }
+        ensures kept {
+            (self.new.events ≡ self.old.events) × (self.new.ranges ≡ self.old.ranges)
+              × (self.new.stack ≡ self.old.stack)
+        }
+        ensures exact { IsRange self.old.text.now s e → (result.0 ≡ s) × (result.1 ≡ e) }
+    {
+        if s <= e && self.text.is_char_boundary(s) && self.text.is_char_boundary(e) {
+            (s, e)
+        } else {
+            self.bad = self.bad.saturating_add(1);
+            (0, 0)
+        }
+    }
+
+    /// Opens a tag at the range `s..e`.
+    pub fn open(&mut self, tag: Tag, s: usize, e: usize)
+        ensures { self.new.events ≡ self.old.events ++ [ Start tag ] }
+        ensures same { self.new.text.now ≡ self.old.text.now }
+    {
+        let r = self.fit(s, e);
+        self.stack.push((end_of(&tag), r.0, r.1));
+        self.events.push(Event::Start(tag));
+        self.ranges.push(r);
+    }
+
+    /// Closes the tag opened last, if there is one, with its own end.
+    pub fn close(&mut self)
+        ensures same { self.new.text.now ≡ self.old.text.now }
+        ensures shrinks { length self.new.stack ≡ length self.old.stack - 1 }
+    {
+        match self.stack.pop() {
+            Some((tag, s, e)) => {
+                self.events.push(Event::End(tag));
+                self.ranges.push((s, e));
+            }
+            None => {}
+        }
+    }
+
+    /// An event that opens and closes nothing.
+    pub fn leaf(&mut self, event: Event, s: usize, e: usize)
+        requires { specs.IsLeaf event }
+        ensures { self.new.events ≡ self.old.events ++ [ event ] }
+        ensures same { self.new.text.now ≡ self.old.text.now }
+    {
+        let r = self.fit(s, e);
+        self.events.push(event);
+        self.ranges.push(r);
+    }
+
+    /// The text that the ranges are in.
+    pub fn text(&self) -> &'a str
+        ensures { result.now ≡ self.now.text.now }
+    {
+        self.text
+    }
+
+    /// The number of open tags.
+    pub fn depth(&self) -> usize
+        ensures { result ≡ length self.now.stack }
+    {
+        self.stack.len()
+    }
+
+    /// Closes every open tag and gives the events.
+    pub fn finish(mut self) -> Parsed
+        ensures { specs.Balanced result.events }
+        ensures fit { specs.Fits self.text.now result.ranges }
+        ensures paired { length result.events ≡ length result.ranges }
+    {
+        for _ in 0..self.stack.len() {
+            self.close();
+        }
+        let Emitter { text: _, events, ranges, stack, bad } = self;
+        Parsed { events, ranges, bad }
+    }
+}

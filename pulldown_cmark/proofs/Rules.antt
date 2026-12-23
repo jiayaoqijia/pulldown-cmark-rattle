@@ -1,0 +1,12 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Facts about the rules' definitions.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], cond, length, ℕ, ◌∷◌, ◌≤◌
+from Rattle.pulldown_cmark.specs.Rules use blanks, is_space_tab
+
+pub blanks_le : (l : List ℕ) → blanks l ≤ length l
+blanks_le [] = omega
+blanks_le (x ∷ r) = grind (blanks_le r)

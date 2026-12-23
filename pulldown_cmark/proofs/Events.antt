@@ -1,0 +1,98 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Facts about the nesting of events and their ranges, for the emitter.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌
+from Rattle.core.specs.Text.Str use IsRange
+from Rattle.pulldown_cmark.specs use Fits, FitsOpen, FitsPairs, IsLeaf, after, code, ends, firsts, run, step, zip
+from Rattle.pulldown_cmark.types use
+    Code, End, HardBreak, Html, InlineHtml, Rule, SoftBreak, Start, Text, events-Event, events-TagEnd
+from native.List use get_elem?, take
+from native.Bool use eqb-eq-true_iff
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub run_nil : (o : Option (List events-TagEnd)) → run o [] ≡ o
+run_nil None = refl
+run_nil (Some _) = refl
+
+-- One more event at the end is one more step.
+pub run_snoc : (o : Option (List events-TagEnd)) (es : List events-Event) (e : events-Event)
+    → run o (es ++ [ e ]) ≡ after (run o es) e
+run_snoc None _ _ = refl
+run_snoc (Some pending) [] e = run_nil (step pending e)
+run_snoc (Some pending) (x ∷ xs) e = run_snoc (step pending x) xs e
+
+pub ends_snoc : (stack : List (events-TagEnd × ℕ × ℕ)) (x : events-TagEnd × ℕ × ℕ)
+    → ends (stack ++ [ x ]) ≡ x.0 ∷ ends stack
+ends_snoc [] _ = refl
+ends_snoc (y ∷ ys) x = ap (λ l. l ++ [ y.0 ]) (ends_snoc ys x)
+
+-- What is left after taking the last entry off the stack.
+pub ends_pop : (stack : List (events-TagEnd × ℕ × ℕ)) (n : ℕ) (v : events-TagEnd × ℕ × ℕ)
+    → length stack ≡ suc n → get_elem? stack n ≡ Some v → ends stack ≡ v.0 ∷ ends (take n stack)
+ends_pop [] _ _ len _ = absurd (omega only (len))
+ends_pop (x ∷ []) zero v _ h = cc only (h)
+ends_pop (x ∷ y ∷ r) zero _ len _ = absurd (omega only (len))
+ends_pop (x ∷ xs) (suc n) v len h = ap (λ l. l ++ [ x.0 ]) (ends_pop xs n v (omega only (len)) h)
+
+pub code_same : (x : events-TagEnd) → eqb (code x) (code x) ≡ true
+code_same x = (eqb-eq-true_iff (code x) (code x)).1 refl
+
+pub fits_snoc : (text : List ℕ) (ranges : List (ℕ × ℕ)) (r : ℕ × ℕ)
+    → Fits text ranges → IsRange text r.0 r.1 → Fits text (ranges ++ [ r ])
+fits_snoc _ [] _ _ h = (h, tt)
+fits_snoc text (q ∷ qs) r f h = (f.0, fits_snoc text qs r f.1 h)
+
+pub fits_open_snoc : (text : List ℕ) (stack : List (events-TagEnd × ℕ × ℕ)) (x : events-TagEnd × ℕ × ℕ)
+    → FitsOpen text stack → IsRange text x.1 x.2 → FitsOpen text (stack ++ [ x ])
+fits_open_snoc _ [] _ _ h = (h, tt)
+fits_open_snoc text (q ∷ qs) x f h = (f.0, fits_open_snoc text qs x f.1 h)
+
+pub fits_open_take : (text : List ℕ) (stack : List (events-TagEnd × ℕ × ℕ)) (n : ℕ)
+    → FitsOpen text stack → FitsOpen text (take n stack)
+fits_open_take _ [] zero _ = tt
+fits_open_take _ [] (suc _) _ = tt
+fits_open_take _ (_ ∷ _) zero _ = tt
+fits_open_take text (q ∷ qs) (suc n) f = (f.0, fits_open_take text qs n f.1)
+
+pub fits_open_at : (text : List ℕ) (stack : List (events-TagEnd × ℕ × ℕ)) (n : ℕ) (v : events-TagEnd × ℕ × ℕ)
+    → FitsOpen text stack → get_elem? stack n ≡ Some v → IsRange text v.1 v.2
+fits_open_at _ [] _ _ _ h = absurd (cc only (h))
+fits_open_at text (q ∷ _) zero v f h = let same : q ≡ v = cc only (h) in subst (λ w. IsRange text w.1 w.2) same f.0
+fits_open_at text (_ ∷ qs) (suc n) v f h = fits_open_at text qs n v f.1 h
+
+pub step_leaf : (pending : List events-TagEnd) (e : events-Event) → IsLeaf e → step pending e ≡ Some pending
+step_leaf _ (Start _) h = absurd h
+step_leaf _ (End _) h = absurd h
+step_leaf _ (Text _) _ = refl
+step_leaf _ (Code _) _ = refl
+step_leaf _ (Html _) _ = refl
+step_leaf _ (InlineHtml _) _ = refl
+step_leaf _ SoftBreak _ = refl
+step_leaf _ HardBreak _ = refl
+step_leaf _ Rule _ = refl
+
+pub some_below : {A : Type 0} (xs : List A) (n : ℕ) (v : A) → get_elem? xs n ≡ Some v → n < length xs
+some_below [] _ _ h = absurd (cc only (h))
+some_below (_ ∷ _) zero _ _ = omega
+some_below (_ ∷ xs) (suc n) v h = omega only (some_below xs n v h)
+
+pub pop_none : {A : Type 0} (xs : List A) → length xs ≡ 0 → take (length xs - 1) xs ≡ xs
+pop_none [] _ = refl
+pop_none (_ ∷ _) h = absurd (omega only (h))
+
+-- The events of the pairs are the events, when there are as many ranges.
+pub firsts_zip : (es : List events-Event) (rs : List (ℕ × ℕ)) → length es ≡ length rs → firsts (zip es rs) ≡ es
+firsts_zip [] _ _ = refl
+firsts_zip (_ ∷ _) [] h = absurd (cc only (h))
+firsts_zip (e ∷ es) (_ ∷ rs) h = ap (λ l. e ∷ l) (firsts_zip es rs (cc only (h)))
+
+-- The ranges of the pairs fit when the ranges do.
+pub fits_zip : (text : List ℕ) (es : List events-Event) (rs : List (ℕ × ℕ)) → Fits text rs → FitsPairs text (zip es rs)
+fits_zip _ [] _ _ = tt
+fits_zip _ (_ ∷ _) [] _ = tt
+fits_zip text (e ∷ es) (r ∷ rs) f = (f.0, fits_zip text es rs f.1)

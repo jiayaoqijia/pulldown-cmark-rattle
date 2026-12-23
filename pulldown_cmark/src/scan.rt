@@ -1,0 +1,601 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Scanners of one line, from position `i` to the line's end `e`.
+
+ghost { from Rattle.core.specs.Sequences.Slice use IsRange as InText, between };
+ghost { from Rattle.pulldown_cmark.specs.Rules use atx_open, blanks, fence_open, has, run, thematic };
+
+use crate::entities;
+use crate::util::{
+    NONE, at, find, is_alnum, is_alpha, is_ascii_punct, is_ascii_ws, is_digit, is_space_tab, push_utf8,
+    starts, starts_ci,
+};
+
+/// The first position from `i` on, up to `e`, whose byte isn't `c`.
+pub fn skip_byte(t: &[u8], i: usize, e: usize, c: u8) -> usize {
+    let mut k = i;
+    for j in i..e {
+        if at(t, j) != c {
+            break;
+        }
+        k = j + 1;
+    }
+    k
+}
+
+/// The first position from `i` on, up to `e`, that isn't a space or a tab.
+pub fn skip_space_tab(t: &[u8], i: usize, e: usize) -> usize {
+    let mut k = i;
+    for j in i..e {
+        if !is_space_tab(at(t, j)) {
+            break;
+        }
+        k = j + 1;
+    }
+    k
+}
+
+/// How many copies of `c` the line starts with.
+pub fn run_len(l: &[u8], c: u8) -> usize
+    ensures { result ≡ run c l.now }
+{
+    let mut n: usize = 0;
+    for &x in l {
+        if x != c {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// How many spaces and tabs the line starts with.
+pub fn blank_len(l: &[u8]) -> usize
+    ensures { result ≡ blanks l.now }
+{
+    let mut n: usize = 0;
+    for &x in l {
+        if !is_space_tab(x) {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Whether the line has `c`.
+pub fn has_byte(l: &[u8], c: u8) -> bool
+    ensures { result ≡ has c l.now }
+{
+    for &x in l {
+        if x == c {
+            return true;
+        }
+    }
+    false
+}
+
+/// `#` to `######`, then a space, a tab or the end: the length with the spaces after it, or 0.
+pub fn atx_start(t: &[u8], i: usize, e: usize) -> usize
+    ensures { InText t.now i e → result ≡ atx_open (between t.now i e) }
+{
+    let line = match t.get(i..e) {
+        Some(l) => l,
+        None => return 0,
+    };
+    let n = run_len(line, b'#');
+    if n == 0 || n > 6 {
+        return 0;
+    }
+    if n == line.len() {
+        return n;
+    }
+    if !is_space_tab(at(line, n)) {
+        return 0;
+    }
+    match line.get(n..) {
+        Some(rest) => n + blank_len(rest),
+        None => 0,
+    }
+}
+
+/// The text of an ATX heading from `i`: without trailing spaces and without a closing sequence after a space.
+pub fn atx_content(t: &[u8], i: usize, e: usize) -> (usize, usize) {
+    let mut limit = e;
+    for _ in i..e {
+        if limit > i && at(t, limit - 1) == b' ' {
+            limit -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut closer = limit;
+    for _ in i..limit {
+        if closer > i && at(t, closer - 1) == b'#' {
+            closer -= 1;
+        } else {
+            break;
+        }
+    }
+    if closer <= i {
+        return (i, i);
+    }
+    let mut sp = closer;
+    for _ in i..closer {
+        if sp > i && at(t, sp - 1) == b' ' {
+            sp -= 1;
+        } else {
+            break;
+        }
+    }
+    if sp < closer {
+        limit = sp;
+    }
+    (i, limit)
+}
+
+/// Three or more backticks or tildes; backticks with none in the rest of the line. The fence's length, or 0.
+pub fn open_fence(t: &[u8], i: usize, e: usize) -> usize
+    ensures { InText t.now i e → result ≡ fence_open (between t.now i e) }
+{
+    let line = match t.get(i..e) {
+        Some(l) => l,
+        None => return 0,
+    };
+    if line.len() == 0 {
+        return 0;
+    }
+    let c = at(line, 0);
+    let n = run_len(line, c);
+    if (c != b'`' && c != b'~') || n < 3 {
+        return 0;
+    }
+    if c == b'`' {
+        if let Some(rest) = line.get(n..) {
+            if has_byte(rest, b'`') {
+                return 0;
+            }
+        }
+    }
+    n
+}
+
+/// At least `len` of `c`, then only spaces.
+pub fn closing_fence(t: &[u8], i: usize, e: usize, c: u8, len: usize) -> bool {
+    let k = skip_byte(t, i, e, c);
+    if k.saturating_sub(i) < len {
+        return false;
+    }
+    skip_byte(t, k, e, b' ') >= e
+}
+
+/// `=` or `-` repeated, then spaces: level 1 or 2, else 0.
+pub fn setext_line(t: &[u8], i: usize, e: usize) -> u8 {
+    let c = at(t, i);
+    if i >= e || (c != b'=' && c != b'-') {
+        return 0;
+    }
+    let k = skip_space_tab(t, skip_byte(t, i, e, c), e);
+    if k < e {
+        return 0;
+    }
+    if c == b'=' { 1 } else { 2 }
+}
+
+/// Three or more of one of `*`, `-`, `_`, with spaces and tabs between.
+pub fn thematic_break(t: &[u8], i: usize, e: usize) -> bool
+    ensures { InText t.now i e → result ≡ thematic (between t.now i e) }
+{
+    let line = match t.get(i..e) {
+        Some(l) => l,
+        None => return false,
+    };
+    if line.len() == 0 {
+        return false;
+    }
+    let c = at(line, 0);
+    if c != b'*' && c != b'-' && c != b'_' {
+        return false;
+    }
+    let mut n: usize = 0;
+    for &x in line {
+        if x == c {
+            n += 1;
+        } else if !is_space_tab(x) {
+            return false;
+        }
+    }
+    n >= 3
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Marker {
+    pub len: usize,
+    pub ordered: bool,
+    pub marker: u8,
+    pub number: u64,
+}
+
+/// A list marker at `i`: a bullet, or one to nine digits and `.` or `)`, then a space, a tab or the end.
+pub fn list_marker(t: &[u8], i: usize, e: usize, interrupts: bool) -> Marker {
+    let none = Marker { len: 0, ordered: false, marker: 0, number: 0 };
+    let c = at(t, i);
+    let mut k = i;
+    let mut ordered = false;
+    let mut marker = c;
+    let mut number: u64 = 0;
+    if i < e && (c == b'*' || c == b'-' || c == b'+') {
+        k = i + 1;
+    } else if i < e && is_digit(c) {
+        let mut digits: usize = 0;
+        for j in i..e {
+            let d = at(t, j);
+            if digits >= 9 || !(d >= b'0' && d <= b'9') {
+                break;
+            }
+            number = number.saturating_mul(10).saturating_add((d - b'0') as u64);
+            k = j + 1;
+            digits += 1;
+        }
+        if interrupts && number != 1 {
+            return none;
+        }
+        let d = at(t, k);
+        if k < e && (d == b'.' || d == b')') {
+            k += 1;
+            ordered = true;
+            marker = d;
+        } else {
+            return none;
+        }
+    } else {
+        return none;
+    }
+    if k < e && !is_space_tab(at(t, k)) {
+        return none;
+    }
+    if interrupts && skip_space_tab(t, k, e) >= e {
+        return none;
+    }
+    Marker { len: k.saturating_sub(i), ordered, marker, number }
+}
+
+/// Removes backslash escapes and decodes character references in `t[s..e]`.
+pub fn unescape(t: &[u8], s: usize, e: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut next = s;
+    for i in s..e {
+        if i < next {
+            continue;
+        }
+        let c = at(t, i);
+        if c == b'\\' && i + 1 < e && is_ascii_punct(at(t, i + 1)) {
+            out.push(at(t, i + 1));
+            next = i + 2;
+        } else if c == b'&' {
+            let n = entity(t, i, e, &mut out);
+            if n > 0 {
+                next = i.saturating_add(n);
+            } else {
+                out.push(c);
+            }
+        } else if c != b'\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn hex_value(d: u8) -> u64 {
+    let l = d | 0x20;
+    if d >= b'0' && d <= b'9' {
+        (d - b'0') as u64
+    } else if l >= b'a' && l <= b'f' {
+        (l - b'a' + 10) as u64
+    } else {
+        16
+    }
+}
+
+/// A character reference at `i` (at `&`): its length, with its text pushed to `out`; or 0.
+pub fn entity(t: &[u8], i: usize, e: usize, out: &mut Vec<u8>) -> usize {
+    if i >= e {
+        return 0;
+    }
+    let mut k = i + 1;
+    if k < e && at(t, k) == b'#' {
+        k += 1;
+        let mut value: u64 = 0;
+        let mut digits: usize = 0;
+        if k < e && (at(t, k) | 0x20) == b'x' {
+            k += 1;
+            for j in k..e {
+                let v = hex_value(at(t, j));
+                if digits >= 6 || v >= 16 {
+                    break;
+                }
+                value = value.saturating_mul(16).saturating_add(v);
+                k = j + 1;
+                digits += 1;
+            }
+        } else {
+            for j in k..e {
+                let d = at(t, j);
+                if digits >= 7 || !(d >= b'0' && d <= b'9') {
+                    break;
+                }
+                value = value.saturating_mul(10).saturating_add((d - b'0') as u64);
+                k = j + 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 || k >= e || at(t, k) != b';' {
+            return 0;
+        }
+        let ok = value != 0 && value <= 0x10FFFF && !(value >= 0xD800 && value <= 0xDFFF);
+        push_utf8(out, if ok { value as u32 } else { 0xFFFD });
+        return (k + 1).saturating_sub(i);
+    }
+    for j in k..e {
+        if !is_alnum(at(t, j)) {
+            break;
+        }
+        k = j + 1;
+    }
+    if k < e && at(t, k) == b';' {
+        let ix = entities::lookup(t, i + 1, k);
+        if ix != NONE {
+            push_utf8(out, entities::first(ix));
+            let second = entities::second(ix);
+            if second != 0 {
+                push_utf8(out, second);
+            }
+            return (k + 1).saturating_sub(i);
+        }
+    }
+    0
+}
+
+fn is_letterdigitdash(c: u8) -> bool {
+    is_alnum(c) || c == b'-'
+}
+
+/// The block tag names, each ended by a space.
+static BLOCK_TAGS: [u8; 356] = [
+    97, 100, 100, 114, 101, 115, 115, 32, 97, 114, 116, 105, 99, 108, 101, 32, 97, 115, 105, 100, 101, 32, 98, 97,
+    115, 101, 32, 98, 97, 115, 101, 102, 111, 110, 116, 32, 98, 108, 111, 99, 107, 113, 117, 111, 116, 101, 32, 98,
+    111, 100, 121, 32, 99, 97, 112, 116, 105, 111, 110, 32, 99, 101, 110, 116, 101, 114, 32, 99, 111, 108, 32, 99,
+    111, 108, 103, 114, 111, 117, 112, 32, 100, 100, 32, 100, 101, 116, 97, 105, 108, 115, 32, 100, 105, 97, 108,
+    111, 103, 32, 100, 105, 114, 32, 100, 105, 118, 32, 100, 108, 32, 100, 116, 32, 102, 105, 101, 108, 100, 115,
+    101, 116, 32, 102, 105, 103, 99, 97, 112, 116, 105, 111, 110, 32, 102, 105, 103, 117, 114, 101, 32, 102, 111,
+    111, 116, 101, 114, 32, 102, 111, 114, 109, 32, 102, 114, 97, 109, 101, 32, 102, 114, 97, 109, 101, 115, 101,
+    116, 32, 104, 49, 32, 104, 50, 32, 104, 51, 32, 104, 52, 32, 104, 53, 32, 104, 54, 32, 104, 101, 97, 100, 32,
+    104, 101, 97, 100, 101, 114, 32, 104, 114, 32, 104, 116, 109, 108, 32, 105, 102, 114, 97, 109, 101, 32, 108,
+    101, 103, 101, 110, 100, 32, 108, 105, 32, 108, 105, 110, 107, 32, 109, 97, 105, 110, 32, 109, 101, 110, 117,
+    32, 109, 101, 110, 117, 105, 116, 101, 109, 32, 110, 97, 118, 32, 110, 111, 102, 114, 97, 109, 101, 115, 32,
+    111, 108, 32, 111, 112, 116, 103, 114, 111, 117, 112, 32, 111, 112, 116, 105, 111, 110, 32, 112, 32, 112, 97,
+    114, 97, 109, 32, 115, 101, 97, 114, 99, 104, 32, 115, 101, 99, 116, 105, 111, 110, 32, 115, 117, 109, 109, 97,
+    114, 121, 32, 116, 97, 98, 108, 101, 32, 116, 98, 111, 100, 121, 32, 116, 100, 32, 116, 102, 111, 111, 116, 32,
+    116, 104, 32, 116, 104, 101, 97, 100, 32, 116, 105, 116, 108, 101, 32, 116, 114, 32, 116, 114, 97, 99, 107, 32,
+    117, 108, 32
+];
+
+fn is_block_tag(t: &[u8], s: usize, e: usize) -> bool {
+    let tags: &[u8] = &BLOCK_TAGS;
+    let mut start: usize = 0;
+    for k in 0..tags.len() {
+        if at(tags, k) == b' ' {
+            if k.saturating_sub(start) == e.saturating_sub(s) {
+                let mut same = true;
+                for j in 0..k.saturating_sub(start) {
+                    if same && crate::util::lower(at(t, s + j)) != at(tags, start + j) {
+                        same = false;
+                    }
+                }
+                if same {
+                    return true;
+                }
+            }
+            start = k + 1;
+        }
+    }
+    false
+}
+
+/// The kind of an HTML block that starts at `i` (at `<`): 1 to 7 as in the spec, with kind 1 split by its
+/// closing tag into 1 for `pre`, 8 for `style`, 9 for `script` and 10 for `textarea`; or 0.
+pub fn html_block_start(t: &[u8], i: usize, e: usize) -> u8 {
+    if i >= e {
+        return 0;
+    }
+    let r = i + 1;
+    let kinds = [1u8, 8, 9, 10];
+    for k in 0..4 {
+        let w: &[u8] = if k == 0 {
+            b"pre"
+        } else if k == 1 {
+            b"style"
+        } else if k == 2 {
+            b"script"
+        } else {
+            b"textarea"
+        };
+        if starts_ci(t, r, w) && w.len() <= e - r {
+            let after = r + w.len();
+            if after == e || is_ascii_ws(at(t, after)) || at(t, after) == b'>' {
+                return kinds[k];
+            }
+        }
+    }
+    if starts(t, r, b"!--") {
+        return 2;
+    }
+    if starts(t, r, b"?") {
+        return 3;
+    }
+    if starts(t, r, b"![CDATA[") {
+        return 5;
+    }
+    if at(t, r) == b'!' && r + 1 < e && is_alpha(at(t, r + 1)) {
+        return 4;
+    }
+    // kind 6
+    let mut s = r;
+    if at(t, s) == b'/' {
+        s += 1;
+    }
+    let mut z = s;
+    for j in s..e {
+        if !is_alnum(at(t, j)) {
+            break;
+        }
+        z = j + 1;
+    }
+    if z > s && is_block_tag(t, s, z) {
+        if z >= e {
+            return 6;
+        }
+        let c = at(t, z);
+        if c == b' ' || c == b'\t' || c == b'>' || (c == b'/' && z + 1 < e && at(t, z + 1) == b'>') {
+            return 6;
+        }
+    }
+    0
+}
+
+/// Kind 7: a whole open or closing tag, then only spaces.
+pub fn html_block_7(t: &[u8], i: usize, e: usize) -> bool {
+    let n = html_tag(t, i, e, false);
+    if n == 0 {
+        return false;
+    }
+    skip_space_tab(t, i.saturating_add(n), e) >= e
+}
+
+/// Whether the line `t[s..e]` ends an HTML block of kind `ty`.
+pub fn html_block_end(t: &[u8], s: usize, e: usize, ty: u8) -> bool {
+    // as in the crate: only the closing tag of the opening one, with the same case
+    let w: &[u8] = match ty {
+        1 => b"</pre>",
+        8 => b"</style>",
+        9 => b"</script>",
+        10 => b"</textarea>",
+        2 => b"-->",
+        3 => b"?>",
+        4 => b">",
+        5 => b"]]>",
+        _ => b"",
+    };
+    w.len() > 0 && find(t, s, e, w) != NONE
+}
+
+fn skip_ws(t: &[u8], i: usize, e: usize, newlines: bool) -> usize {
+    let mut k = i;
+    for j in i..e {
+        let c = at(t, j);
+        if c == b' ' || c == b'\t' || c == 0x0b || c == 0x0c || (newlines && (c == b'\n' || c == b'\r')) {
+            k = j + 1;
+        } else {
+            break;
+        }
+    }
+    k
+}
+
+fn is_attr_value_end(x: u8) -> bool {
+    is_ascii_ws(x) || x == b'"' || x == b'\'' || x == b'=' || x == b'<' || x == b'>' || x == b'`'
+}
+
+fn is_attr_name(c: u8) -> bool {
+    is_alnum(c) || c == b'_' || c == b'.' || c == b':' || c == b'-'
+}
+
+/// One attribute at `k`, after the space before it: the position after it, or `NONE`.
+fn attribute(t: &[u8], k: usize, e: usize, newlines: bool) -> usize {
+    let c = at(t, k);
+    if k >= e || !(is_alpha(c) || c == b'_' || c == b':') {
+        return NONE;
+    }
+    let mut after_name = k + 1;
+    for j in k + 1..e {
+        if !is_attr_name(at(t, j)) {
+            break;
+        }
+        after_name = j + 1;
+    }
+    let j = skip_ws(t, after_name, e, newlines);
+    if j >= e || at(t, j) != b'=' {
+        return after_name;
+    }
+    let v = skip_ws(t, j + 1, e, newlines);
+    if v >= e {
+        return NONE;
+    }
+    let q = at(t, v);
+    if q == b'"' || q == b'\'' {
+        for w in v + 1..e {
+            if at(t, w) == q {
+                return w + 1;
+            }
+        }
+        return NONE;
+    }
+    let mut w = v;
+    for x in v..e {
+        if is_attr_value_end(at(t, x)) {
+            break;
+        }
+        w = x + 1;
+    }
+    if w == v { NONE } else { w }
+}
+
+/// An open tag or a closing tag at `i` (at `<`): its length, or 0. Line ends count as space if `newlines`.
+pub fn html_tag(t: &[u8], i: usize, e: usize, newlines: bool) -> usize {
+    if i >= e {
+        return 0;
+    }
+    let mut k = i + 1;
+    let close = k < e && at(t, k) == b'/';
+    if close {
+        k += 1;
+    }
+    if !(k < e && is_alpha(at(t, k))) {
+        return 0;
+    }
+    k += 1;
+    for j in k..e {
+        if !is_letterdigitdash(at(t, j)) {
+            break;
+        }
+        k = j + 1;
+    }
+    if !close {
+        // each attribute takes at least two bytes: a space and a name
+        for _ in i..e {
+            let before = k;
+            k = skip_ws(t, k, e, newlines);
+            let c = at(t, k);
+            if k < e && (c == b'/' || c == b'>') {
+                break;
+            }
+            if k == before || k >= e {
+                return 0;
+            }
+            let next = attribute(t, k, e, newlines);
+            if next == NONE {
+                return 0;
+            }
+            k = next;
+        }
+    }
+    k = skip_ws(t, k, e, newlines);
+    if !close && k < e && at(t, k) == b'/' {
+        k += 1;
+    }
+    if k < e && at(t, k) == b'>' {
+        return (k + 1).saturating_sub(i);
+    }
+    0
+}

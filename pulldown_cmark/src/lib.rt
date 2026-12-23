@@ -1,0 +1,321 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! A CommonMark parser that gives a list of events with their source ranges, and an HTML writer for them.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod blocks;
+pub mod entities;
+pub mod events;
+pub mod fold;
+pub mod html;
+pub mod inline;
+pub mod punct;
+pub mod refs;
+pub mod scan;
+pub mod util;
+
+use blocks::{Block, Doc, FCODE, HEADING, HTML, ICODE, ITEM, LIST, PARA, QUOTE, ROOT, RULE};
+use events::Emitter;
+ghost { from Rattle.pulldown_cmark.specs.Writer use html as writer_html };
+
+use std::marker::Model;
+use std::vec::IntoIter;
+use util::{add, push_slice, sub};
+
+pub use events::{Event, Parsed, Tag, TagEnd};
+
+/// Bytes as text; bytes that aren't UTF-8 give the empty text.
+fn string(b: Vec<u8>) -> String {
+    match String::from_utf8(b) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    }
+}
+
+/// The source position of position `k` of a paragraph's text.
+fn source(map: &[(usize, usize)], k: usize) -> usize {
+    let mut best: (usize, usize) = (0, 0);
+    let mut any = false;
+    for &(at, from) in map {
+        if at <= k {
+            best = (at, from);
+            any = true;
+        } else {
+            break;
+        }
+    }
+    if !any {
+        return 0;
+    }
+    add(best.1, sub(k, best.0))
+}
+
+/// The events of the inline content of block `b`.
+fn inlines(em: &mut Emitter, doc: &Doc, b: usize)
+    ensures same { em.new.text.now ≡ em.old.text.now }
+{
+    let (content, map, skip, atx) = match doc.blocks.get(b) {
+        Some(blk) => {
+            if blk.kind == HEADING && !blk.setext {
+                let mut c = Vec::new();
+                let mut m = Vec::new();
+                if let Some(l) = blk.lines.get(0) {
+                    m.push((0, l.start));
+                    push_slice(&mut c, em.text().as_bytes(), l.start, l.end);
+                }
+                (c, m, 0, true)
+            } else {
+                (blk.content.clone(), blk.map.clone(), blk.skip, false)
+            }
+        }
+        None => (Vec::new(), Vec::new(), 0, false),
+    };
+    let map = map.as_slice();
+    let items = inline::parse(content.as_slice(), skip, &doc.refs, atx);
+    for it in items.as_slice() {
+        let s = source(map, it.s);
+        let e = source(map, it.e);
+        let k = it.kind;
+        if k == inline::TEXT {
+            if it.text.len() > 0 {
+                em.leaf(Event::Text(string(it.text.clone())), s, e);
+            }
+        } else if k == inline::CODE {
+            em.leaf(Event::Code(string(it.text.clone())), s, e);
+        } else if k == inline::HTML {
+            em.leaf(Event::InlineHtml(string(it.text.clone())), s, e);
+        } else if k == inline::SOFT {
+            em.leaf(Event::SoftBreak, s, e);
+        } else if k == inline::HARD {
+            em.leaf(Event::HardBreak, s, e);
+        } else if k == inline::DELIM {
+            let mut used: usize = 0;
+            for &n in it.closes.as_slice() {
+                em.close();
+                used = add(used, n as usize);
+            }
+            if it.remaining > 0 {
+                let mut t = Vec::new();
+                for _ in 0..it.remaining {
+                    t.push(it.ch);
+                }
+                let from = add(it.s, used);
+                em.leaf(Event::Text(string(t)), source(map, from), source(map, add(from, it.remaining)));
+            }
+            let opens = it.opens.as_slice();
+            for j in 0..opens.len() {
+                if let Some(&(n, end)) = opens.get(opens.len() - 1 - j) {
+                    let tag = if n == 2 { Tag::Strong } else { Tag::Emphasis };
+                    em.open(tag, s, source(map, end));
+                }
+            }
+        } else if k == inline::LSTART {
+            let dest = string(it.dest.clone());
+            let title = string(it.title.clone());
+            let tag = if it.image { Tag::Image(it.ltype, dest, title) } else { Tag::Link(it.ltype, dest, title) };
+            em.open(tag, s, e);
+        } else {
+            em.close();
+        }
+    }
+}
+
+/// The lines of a code block or an HTML block, each as one event.
+fn lines(em: &mut Emitter, t: &[u8], blk: &Block, html: bool)
+    ensures same { em.new.text.now ≡ em.old.text.now }
+{
+    for l in blk.lines.as_slice() {
+        let mut v = Vec::new();
+        for _ in 0..l.spaces {
+            v.push(b' ');
+        }
+        push_slice(&mut v, t, l.start, l.end);
+        if l.eol {
+            v.push(b'\n');
+        }
+        let ev = if html { Event::Html(string(v)) } else { Event::Text(string(v)) };
+        em.leaf(ev, l.start, l.end);
+    }
+}
+
+/// Whether block `b` is a list whose items are tight.
+fn is_tight_list(doc: &Doc, b: usize) -> bool {
+    match doc.blocks.get(b) {
+        Some(x) => x.kind == LIST && x.tight,
+        None => false,
+    }
+}
+
+/// The events of a CommonMark text and the range of each.
+pub fn parse(text: &str) -> Parsed
+    ensures { specs.Balanced result.events }
+    ensures fit { specs.Fits text.now result.ranges }
+    ensures paired { length result.events ≡ length result.ranges }
+{
+    let t = text.as_bytes();
+    let doc = blocks::parse(t);
+    let mut em = Emitter::new(text);
+    // A walk of the tree: each entry is a block, the next of its children to visit, and whether it is in a
+    // tight list's item. Each step goes down to a child or up from a block, so each block takes two.
+    let mut stack: Vec<(usize, usize, bool)> = Vec::new();
+    stack.push((0, 0, false));
+    for _ in 0..add(doc.blocks.len().saturating_mul(2), 2) {
+        let (b, k, tight) = match stack.last() {
+            Some(&top) => top,
+            None => break,
+        };
+        let (kind, start, end, nchildren) = match doc.blocks.get(b) {
+            Some(x) => (x.kind, x.start, x.end, x.children.len()),
+            None => (ROOT, 0, 0, 0),
+        };
+        if k == 0 && b != 0 {
+            if let Some(blk) = doc.blocks.get(b) {
+                if kind == QUOTE {
+                    em.open(Tag::BlockQuote, start, end);
+                } else if kind == LIST {
+                    em.open(Tag::List(if blk.ordered { Some(blk.number) } else { None }), start, end);
+                } else if kind == ITEM {
+                    em.open(Tag::Item, start, end);
+                } else if kind == PARA {
+                    if !blk.removed {
+                        if !tight {
+                            em.open(Tag::Paragraph, start, end);
+                        }
+                        inlines(&mut em, &doc, b);
+                        if !tight {
+                            em.close();
+                        }
+                    }
+                } else if kind == HEADING {
+                    em.open(Tag::Heading(blk.level), start, end);
+                    inlines(&mut em, &doc, b);
+                    em.close();
+                } else if kind == ICODE || kind == FCODE {
+                    let info = if kind == FCODE { Some(string(blk.info.clone())) } else { None };
+                    em.open(Tag::CodeBlock(info), start, end);
+                    lines(&mut em, t, blk, false);
+                    em.close();
+                } else if kind == HTML {
+                    em.open(Tag::HtmlBlock, start, end);
+                    lines(&mut em, t, blk, true);
+                    em.close();
+                } else if kind == RULE {
+                    em.leaf(Event::Rule, start, end);
+                }
+            }
+        }
+        let container = kind == ROOT || kind == QUOTE || kind == LIST || kind == ITEM;
+        if container && k < nchildren {
+            let child = match doc.blocks.get(b) {
+                Some(x) => util::id_at(x.children.as_slice(), k),
+                None => 0,
+            };
+            let parent = if stack.len() >= 2 { util::id_at_pair(stack.as_slice(), stack.len() - 2) } else { 0 };
+            let child_tight = kind == ITEM && stack.len() >= 2 && is_tight_list(&doc, parent);
+            stack.pop();
+            stack.push((b, k + 1, tight));
+            stack.push((child, 0, child_tight));
+        } else {
+            if container && b != 0 {
+                em.close();
+            }
+            stack.pop();
+        }
+    }
+    em.finish()
+}
+
+/// The HTML of a CommonMark text: that of its events, which are balanced.
+pub fn to_html(text: &str) -> String
+    ensures { (events : List types.events-Event) × specs.Balanced events × (result ≡ writer_html events) }
+{
+    let p = parse(text);
+    let mut s = String::new();
+    html::push_html(&mut s, p.events.as_slice());
+    s
+}
+
+/// The events of a text, one at a time, as `pulldown_cmark::Parser` gives them. A contract sees the events that it
+/// has left.
+#[derive(Drop)]
+pub struct Parser<'a> {
+    text: &'a str,
+    events: IntoIter<Event>,
+    ranges: IntoIter<(usize, usize)>,
+    ghost paired: { length events ≡ length ranges },
+    ghost fit: { specs.Fits text.now ranges },
+}
+
+impl<'a> Model for Parser<'a> {
+    ghost Value = { List ℕ × List types.events-Event };
+    ghost Parser = { λ text events ranges. (text.now, events) };
+}
+
+impl<'a> Parser<'a> {
+    /// The parser of a text: its model is the text and the events still to come, and they are balanced.
+    pub fn new(text: &'a str) -> Parser<'a>
+        ensures text { result.0 ≡ text.now }
+        ensures { specs.Balanced result.1 }
+    {
+        let Parsed { events, ranges, bad: _ } = parse(text);
+        Parser { text, events: events.into_iter(), ranges: ranges.into_iter() }
+    }
+
+    /// The events that are left, each with its range of the text, which starts and ends at characters of the text.
+    pub fn into_offset_iter(self) -> OffsetIter<'a>
+        ensures text { result.0 ≡ self.0 }
+        ensures events { specs.firsts result.1 ≡ self.1 }
+        ensures fit { specs.FitsPairs result.0 result.1 }
+    {
+        let Parser { text, events, ranges } = self;
+        OffsetIter { text, events, ranges }
+    }
+}
+
+impl<'a> Iterator for Parser<'a> {
+    type Item = Event;
+
+    ghost next_gives = { specs.iter.Lifted specs.KeepsFirst };
+    ghost remaining = { specs.keeps_first };
+
+    fn next(&mut self) -> Option<Event> {
+        let event = self.events.next();
+        let _ = self.ranges.next();
+        event
+    }
+}
+
+/// The events of a text, each with its range. Its model is the text and the pairs still to come; each range starts
+/// and ends at characters of the text.
+#[derive(Drop)]
+pub struct OffsetIter<'a> {
+    text: &'a str,
+    events: IntoIter<Event>,
+    ranges: IntoIter<(usize, usize)>,
+    ghost paired: { length events ≡ length ranges },
+    ghost fit: { specs.Fits text.now ranges },
+}
+
+impl<'a> Model for OffsetIter<'a> {
+    ghost Value = { List ℕ × List (types.events-Event × (ℕ × ℕ)) };
+    ghost OffsetIter = { λ text events ranges. (text.now, specs.zip events ranges) };
+}
+
+impl<'a> Iterator for OffsetIter<'a> {
+    type Item = (Event, (usize, usize));
+
+    ghost next_gives = { specs.iter.Lifted specs.KeepsFirst };
+    ghost remaining = { specs.keeps_first };
+
+    fn next(&mut self) -> Option<(Event, (usize, usize))> {
+        let event = self.events.next();
+        let range = self.ranges.next();
+        match (event, range) {
+            (Some(e), Some(r)) => Some((e, r)),
+            _ => None,
+        }
+    }
+}

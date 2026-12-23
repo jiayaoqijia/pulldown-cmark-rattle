@@ -1,0 +1,74 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the escapes guarantee: no `<` or `>` comes out of them, no `"` or `'` in an attribute, and a browser reads
+-- the escaped text back as the text itself, so no byte of the input becomes markup.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, true, ℕ, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.pulldown_cmark.specs.Writer use contains, escape, piece, piece_href, unescape
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- One byte, then the rest.
+pub read_piece : (body : Bool) (c : ℕ) (t : List ℕ) → unescape 0 (piece body c ++ t) ≡ c ∷ unescape 0 t
+read_piece body c t = grind
+
+-- A browser reads escaped text back as the text.
+pub read_escape : (body : Bool) (s : List ℕ) → unescape 0 (escape (piece body) s) ≡ s
+read_escape _ [] = refl
+read_escape body (c ∷ s) = read_piece body c (escape (piece body) s) ∙ ap (λ r. c ∷ r) (read_escape body s)
+
+pub contains_append : (b : ℕ) (xs ys : List ℕ) → contains b (xs ++ ys) ≡ (contains b xs || contains b ys)
+contains_append _ [] _ = refl
+contains_append b (x ∷ xs) ys = grind (contains_append b xs ys)
+
+-- The bytes that a piece never has: `<` and `>`, and in an attribute `"` and `'` too.
+pub piece_lt : (body : Bool) (c : ℕ) → contains 60 (piece body c) ≡ false
+piece_lt body c = grind
+
+pub piece_gt : (body : Bool) (c : ℕ) → contains 62 (piece body c) ≡ false
+piece_gt body c = grind
+
+pub piece_quote : (c : ℕ) → contains 34 (piece false c) ≡ false
+piece_quote c = grind
+
+pub piece_apostrophe : (c : ℕ) → contains 39 (piece false c) ≡ false
+piece_apostrophe c = grind
+
+pub href_lt : (c : ℕ) → contains 60 (piece_href c) ≡ false
+href_lt c = grind
+
+pub href_gt : (c : ℕ) → contains 62 (piece_href c) ≡ false
+href_gt c = grind
+
+pub href_quote : (c : ℕ) → contains 34 (piece_href c) ≡ false
+href_quote c = grind
+
+-- So escaped text has none of them.
+pub escape_lacks : (f : ℕ → List ℕ) (b : ℕ) → ((c : ℕ) → contains b (f c) ≡ false)
+    → (s : List ℕ) → contains b (escape f s) ≡ false
+escape_lacks _ _ _ [] = refl
+escape_lacks f b none (c ∷ s) =
+    contains_append b (f c) (escape f s) ∙ grind (none c, escape_lacks f b none s)
+
+pub text_has_no_lt : (body : Bool) (s : List ℕ) → contains 60 (escape (piece body) s) ≡ false
+text_has_no_lt body = escape_lacks (piece body) 60 (piece_lt body)
+
+pub text_has_no_gt : (body : Bool) (s : List ℕ) → contains 62 (escape (piece body) s) ≡ false
+text_has_no_gt body = escape_lacks (piece body) 62 (piece_gt body)
+
+pub attribute_has_no_quote : (s : List ℕ) → contains 34 (escape (piece false) s) ≡ false
+attribute_has_no_quote = escape_lacks (piece false) 34 piece_quote
+
+pub attribute_has_no_apostrophe : (s : List ℕ) → contains 39 (escape (piece false) s) ≡ false
+attribute_has_no_apostrophe = escape_lacks (piece false) 39 piece_apostrophe
+
+pub href_has_no_quote : (s : List ℕ) → contains 34 (escape piece_href s) ≡ false
+href_has_no_quote = escape_lacks piece_href 34 href_quote
+
+pub href_has_no_lt : (s : List ℕ) → contains 60 (escape piece_href s) ≡ false
+href_has_no_lt = escape_lacks piece_href 60 href_lt
+
+pub href_has_no_gt : (s : List ℕ) → contains 62 (escape piece_href s) ≡ false
+href_has_no_gt = escape_lacks piece_href 62 href_gt

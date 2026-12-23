@@ -1,0 +1,48 @@
+// Copyright 2026 The pulldown-cmark-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Turns Markdown into HTML, and lists events with their ranges, with a contract on the function that gives the
+//! events of a text.
+
+#![targets("x86_64-linux")]
+
+use pulldown_cmark::{Event, Parser};
+
+ghost { from Rattle.pulldown_cmark.specs use Balanced };
+
+/// The events of a text: each end closes the tag opened last, and every tag is closed.
+#[total]
+pub fn events(text: &str) -> Vec<Event>
+    ensures { Balanced result }
+{
+    let parsed = pulldown_cmark::parse(text);
+    parsed.events
+}
+
+/// What kind of event it is.
+#[total]
+fn kind(event: &Event) -> &'static str {
+    match event {
+        Event::Start(_) => "start",
+        Event::End(_) => "end",
+        Event::Text(_) => "text",
+        Event::Code(_) => "code",
+        Event::Html(_) => "html",
+        Event::InlineHtml(_) => "inline html",
+        Event::SoftBreak => "soft break",
+        Event::HardBreak => "hard break",
+        Event::Rule => "rule",
+    }
+}
+
+#[unconfined]
+fn main() {
+    let text = "# Hello\n\nSome *emphasis* and a [link](https://example.com).\n";
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, events(text).as_slice());
+    print!("{}", html);
+    for (event, (start, end)) in Parser::new("* one\n* two\n").into_offset_iter() {
+        println!("{}..{} {}", start, end, kind(&event));
+    }
+    print!("{}", pulldown_cmark::to_html("a < b & \"c\"\n"));
+}

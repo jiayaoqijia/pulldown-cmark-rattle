@@ -1,0 +1,140 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers for the HTML writer's loops.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Writing ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, true, ℕ, ⊤, ◌%◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.pulldown_cmark.crate.needs use
+    html-escape_html-loop-i-preserved-goal, html-escape_html-returns-goal, html-first_space-loop-i-preserved-goal,
+    html-first_space-returns-goal, html-first_space-returns-then-b-eq32-goal, html-push_number-returns-goal,
+    html-push_code_open-index-requires-goal
+from Rattle.pulldown_cmark.crate.proofs.Writer use
+    escape_last, escape_step_plain, escape_step_special, piece_nonempty, rep_plain, rep_special, space_found,
+    space_next, special_small
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, test_in
+from Rattle.core.specs.Text.Str use IsBoundary, address_space
+from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii
+from Rattle.core.specs.Numbers.Decimal use digit, of_natural
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.pulldown_cmark.specs.Writer use before_space, piece
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, elements, get_elem?, get_elem?-eq-get_or, get_or, take, take_of_length-le
+from Rattle.pulldown_cmark.crate.proofs.Events use some_below
+from std.Logic use ◌⊎◌
+from std.List use append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub html-first_space-returns-then-b-eq32 {𝓁} : html-first_space-returns-then-b-eq32-goal {𝓁}
+html-first_space-returns-then-b-eq32 known =
+    let b = known.args.b.now in
+    let got : get_elem? b known.loop-i.i ≡ Some 32 =
+        subst (λ v. get_elem? b known.loop-i.i ≡ Some v) known.if-b-eq32.is known.element-b.is in
+    space_found b known.loop-i.i got known.loop-i.invariant.1
+
+pub html-first_space-loop-i-preserved {𝓁} : html-first_space-loop-i-preserved-goal {𝓁}
+html-first_space-loop-i-preserved known =
+    let b = known.args.b.now in
+    let i = known.loop-i.i in
+    let k1 : (i + 1) % (address_space known.target) ≡ i + 1 =
+      ap (λ m. (i + 1) % m) known.wide_words.address_space
+      ∙ omega only (known.loop-i-test.is, known.len.range, known.wide_words.address_space) in
+    rw k1 (omega only (known.loop-i-test.is, known.len.ensures.value),
+      space_next b i known.element-b.value known.element-b.is known.if-b-eq32.is known.loop-i.invariant.1)
+
+pub html-first_space-returns {𝓁} : html-first_space-returns-goal {𝓁}
+html-first_space-returns known =
+    let b = known.args.b.now in
+    let i = known.loop-i.i in
+    let inv = known.loop-i.invariant in
+    let all : take i b ≡ b = take_of_length-le b (omega only (known.loop-i-test.is, known.len.ensures.value)) in
+    let none : before_space b ≡ b = subst (λ l. before_space l ≡ l) all inv.1 in
+    take_of_length-le b (omega only (known.len-2.ensures.value)) ∙ sym none
+
+pub html-push_number-returns {𝓁} : html-push_number-returns-goal {𝓁}
+html-push_number-returns known =
+    let n = known.args.n in
+    let d : ℕ = 48 + n % 10 in
+    let enc : encode d ≡ [ d ] = encode_ascii omega in
+    let pushed : known.args.out.new ≡ known.if-n-ge10.out ++ [ d ] =
+        known.push.ensures.value ∙ ap (λ l. known.if-n-ge10.out ++ l) enc in
+    elim known.if-n-ge10.branch [
+      | inl way ↦
+          let lt : ltb n 10 ≡ false = (ltb-eq-false_iff n 10).1 way.if-n-ge10.is in
+          let digits : of_natural n ≡ of_natural (n / 10) ++ [ digit (n % 10) ] =
+              last_digit n ∙ ap (λ c. cond c [] (of_natural (n / 10)) ++ [ digit (n % 10) ]) lt in
+          pushed ∙ ap (λ l. l ++ [ d ]) (way.out-is ∙ way.push_number.ensures.value)
+            ∙ append_assoc known.args.out.old (of_natural (n / 10)) [ d ]
+            ∙ ap (λ l. known.args.out.old ++ l) (sym digits)
+      | inr way ↦
+          let lt : ltb n 10 ≡ true = (ltb-eq-true_iff n 10).1 way.if-n-ge10.is in
+          let digits : of_natural n ≡ [ digit (n % 10) ] =
+              last_digit n ∙ ap (λ c. cond c [] (of_natural (n / 10)) ++ [ digit (n % 10) ]) lt in
+          pushed ∙ ap (λ l. l ++ [ d ]) way.out-is ∙ ap (λ l. known.args.out.old ++ l) (sym digits)
+    ]
+
+pub html-escape_html-returns {𝓁} : html-escape_html-returns-goal {𝓁}
+html-escape_html-returns known =
+    let s = known.args.s.now in
+    let inv = known.loop-i.invariant in
+    let le : length s ≤ known.loop-i.i = omega only (known.loop-i-test.is, known.len.ensures.value,
+        ap length known.as_bytes-b.ensures.same) in
+    known.push_str-2.ensures.value ∙ ap (λ t. known.loop-i.out ++ t) known.index-2.ensures.value
+      ∙ escape_last known.loop-i.out known.args.out.old s known.args.body known.loop-i.mark known.loop-i.i le inv.3
+
+pub html-escape_html-loop-i-preserved {𝓁} : html-escape_html-loop-i-preserved-goal {𝓁}
+html-escape_html-loop-i-preserved known =
+    let s = known.args.s.now in
+    let body = known.args.body in
+    let i = known.loop-i.i in
+    let m = known.loop-i.mark in
+    let c = known.element-b.value in
+    let out = known.loop-i.out in
+    let inv = known.loop-i.invariant in
+    let got : get_elem? s i ≡ Some c =
+        subst (λ l. get_elem? l i ≡ Some c) known.as_bytes-b.ensures.same known.element-b.is in
+    let room : i + 1 ≤ length s = omega only (known.loop-i-test.is, known.len.ensures.value,
+        ap length known.as_bytes-b.ensures.same) in
+    let k1 : (i + 1) % (address_space known.target) ≡ i + 1 =
+      ap (λ k. (i + 1) % k) known.wide_words.address_space
+      ∙ omega only (known.loop-i-test.is, known.len.range, known.wide_words.address_space) in
+    let rep = known.replacement-rep.ensures.value in
+    elim known.if-len-gt0.branch [
+      | inl way ↦
+          let sp = rep_special _ _ _ rep (omega only (way.if-len-gt0.is, known.len-2.ensures.value)) in
+          let piece_is : known.replacement-rep.result.now ≡ piece body c = sp.1 in
+          let out_is : known.if-len-gt0.out ≡ (out ++ drop m (take i s)) ++ piece body c =
+              way.out-is ∙ way.push_str-then-len-gt0.ensures.value
+                ∙ ap (λ l. l ++ known.replacement-rep.result.now)
+                    (way.push_str.ensures.value ∙ ap (λ t. out ++ t) way.index.ensures.value)
+                ∙ ap (λ l. (out ++ drop m (take i s)) ++ l) piece_is in
+          let next : IsBoundary s (i + 1) = subst (IsBoundary s) omega
+              (after_ascii s i c (test_in known.as_bytes-b.ensures.is_utf8) got (special_small body c sp.0)) in
+          rw (k1, out_is, way.mark-is, way.mark.is)
+            (omega, room, next, escape_step_special out known.args.out.old s body m i c got inv.3)
+      | inr way ↦
+          let sp = rep_plain _ _ _ rep (omega only (way.if-len-gt0.is, known.len-2.ensures.value))
+              (piece_nonempty body c) in
+          rw (k1, way.out-is, way.mark-is)
+            (omega only (inv.0), room, inv.2, escape_step_plain out known.args.out.old s body m i c inv.0 got sp inv.3)
+    ]
+
+pub html-push_code_open-index-requires {𝓁} : html-push_code_open-index-requires-goal {𝓁}
+html-push_code_open-index-requires known =
+    let t = known.deref.result.now in
+    let same : known.as_bytes.result.now ≡ t = known.as_bytes.ensures.same ∙ sym known.deref.ensures.value in
+    let k = known.first_space-k.result in
+    let le : k ≤ length t = subst (λ l. k ≤ length l) same known.first_space-k.ensures.fits in
+    let place = subst (λ l. (k ≡ length l) ⊎ (get_or l k 0 ≡ 32)) same known.first_space-k.ensures.place in
+    (le, λ byte pos got six. elim place [
+      | inl at_end ↦ absurd (omega only (at_end, some_below t k byte got))
+      | inr space ↦
+          let is32 : byte ≡ 32 = cc only (got, get_elem?-eq-get_or t 0 (some_below t k byte got), space) in
+          absurd (omega only (is32, six))
+    ])

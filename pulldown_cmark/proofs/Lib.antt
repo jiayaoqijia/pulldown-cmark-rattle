@@ -1,0 +1,103 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+pub mod Escapes
+pub mod Events
+pub mod Rules
+pub mod Writer
+pub mod Writing
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from std.List use append-nil, append_assoc
+from native.List use lengths
+from Rattle.pulldown_cmark.crate.proofs.Events use
+    code_same, ends_pop, ends_snoc, fits_open_at, fits_open_snoc, fits_open_take, fits_snoc, pop_none, run_snoc,
+    some_below, step_leaf
+from Rattle.pulldown_cmark.specs use ends
+from native.List use get_elem?, length, take
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from RattleGenerated.Prelude use Some, inl, inr, ◌∷◌, ◌++◌, []
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+from Rattle.pulldown_cmark.crate.proofs.Events use firsts_zip, fits_zip
+from Rattle.pulldown_cmark.crate.proofs.Rules use blanks_le
+from Rattle.pulldown_cmark.crate.needs use scan-atx_start-overflow_add-result-goal
+from Rattle.pulldown_cmark.crate.needs use
+    impl-Parser-a-into_offset_iter-returns-clause-events-goal, impl-Parser-a-into_offset_iter-returns-clause-fit-goal
+from Rattle.pulldown_cmark.crate.needs use
+    events-impl-Emitter-a-close-invariant_of-self-goal, events-impl-Emitter-a-leaf-invariant_of-self-goal,
+    events-impl-Emitter-a-open-invariant_of-self-goal
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc, run_snoc, ends_snoc, code_same)
+
+pub events-impl-Emitter-a-open-invariant_of-self {𝓁} : events-impl-Emitter-a-open-invariant_of-self-goal {𝓁}
+events-impl-Emitter-a-open-invariant_of-self known =
+    let inv = known.ranges.self-invariant in
+    let kept = known.fit-r.ensures.kept in
+    let same = known.fit-r.ensures.same in
+    record {
+      nested = simp (known.push-2.ensures.value, kept.0, run_snoc, inv.nested, known.push.ensures.value, kept.2,
+          ends_snoc, known.end_of.ensures.value) refl;
+      fit = (rw (known.push-3.ensures.value, kept.1, same) (fits_snoc _ _ _ inv.fit.0 known.fit-r.ensures.value),
+          rw (known.push.ensures.value, kept.2, same) (fits_open_snoc _ _ _ inv.fit.1 known.fit-r.ensures.value));
+      paired = grind (known.push-2.ensures.value, known.push-3.ensures.value, kept.0, kept.1, inv.paired, lengths);
+    }
+
+pub events-impl-Emitter-a-close-invariant_of-self {𝓁} : events-impl-Emitter-a-close-invariant_of-self-goal {𝓁}
+events-impl-Emitter-a-close-invariant_of-self known =
+    let inv = known.ranges.self-invariant in
+    let old = known.args.self.old in
+    let n : ℕ = length old.stack - 1 in
+    elim known.match-pop.branch [
+      | inl way ↦
+          let top = way.in-Some.field-0 in
+          let got : get_elem? old.stack n ≡ Some top = sym known.pop.ensures.last ∙ way.in-Some.is in
+          let len : length old.stack ≡ suc n = omega only (some_below old.stack n top got) in
+          let ends_old : ends old.stack ≡ top.0 ∷ ends (take n old.stack) = ends_pop old.stack n top len got in
+          record {
+            nested = simp (way.self-events-is, way.push.ensures.value, run_snoc, inv.nested, ends_old, code_same,
+                known.pop.ensures.rest) refl;
+            fit = (rw (way.self-ranges-is, way.push-in-Some.ensures.value)
+                    (fits_snoc _ _ _ inv.fit.0 (fits_open_at _ _ _ _ inv.fit.1 got)),
+                rw known.pop.ensures.rest (fits_open_take _ _ _ inv.fit.1));
+            paired = grind (way.self-events-is, way.push.ensures.value, way.self-ranges-is,
+                way.push-in-Some.ensures.value, inv.paired, lengths);
+          }
+      | inr way ↦
+          let same : known.borrow-pop.new ≡ old.stack =
+              known.pop.ensures.rest ∙ pop_none old.stack (known.pop.ensures.some way.in-None.is) in
+          record {
+            nested = rw (way.self-events-is, same) inv.nested;
+            fit = (rw way.self-ranges-is inv.fit.0, rw same inv.fit.1);
+            paired = rw (way.self-events-is, way.self-ranges-is) inv.paired;
+          }
+    ]
+
+pub events-impl-Emitter-a-leaf-invariant_of-self {𝓁} : events-impl-Emitter-a-leaf-invariant_of-self-goal {𝓁}
+events-impl-Emitter-a-leaf-invariant_of-self known =
+    let inv = known.ranges.self-invariant in
+    let kept = known.fit-r.ensures.kept in
+    let same = known.fit-r.ensures.same in
+    record {
+      nested = simp (known.push.ensures.value, kept.0, run_snoc, inv.nested, kept.2, step_leaf _ _ known.requires) refl;
+      fit = (rw (known.push-2.ensures.value, kept.1, same) (fits_snoc _ _ _ inv.fit.0 known.fit-r.ensures.value),
+          rw (kept.2, same) inv.fit.1);
+      paired = grind (known.push.ensures.value, known.push-2.ensures.value, kept.0, kept.1, inv.paired, lengths);
+    }
+
+pub scan-atx_start-overflow_add-result {𝓁} : scan-atx_start-overflow_add-result-goal {𝓁}
+scan-atx_start-overflow_add-result known =
+    let le = blanks_le known.in-Some-get.field-0.now in
+    omega only (le, known.blank_len.ensures.value, known.ranges-rest.rest-length, known.if-n-gt6.is,
+        known.wide_words.address_space)
+
+pub impl-Parser-a-into_offset_iter-returns-clause-events {𝓁}
+    : impl-Parser-a-into_offset_iter-returns-clause-events-goal {𝓁}
+impl-Parser-a-into_offset_iter-returns-clause-events known =
+    rw known.fields_of-self.is (firsts_zip _ _ known.invariant_of-self.paired)
+
+pub impl-Parser-a-into_offset_iter-returns-clause-fit {𝓁} : impl-Parser-a-into_offset_iter-returns-clause-fit-goal {𝓁}
+impl-Parser-a-into_offset_iter-returns-clause-fit known = fits_zip _ _ _ known.invariant_of-self.fit

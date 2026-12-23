@@ -1,0 +1,112 @@
+-- Copyright 2026 The pulldown-cmark-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Facts for the HTML writer: escaping a text byte by byte, and finding its first space.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌
+from Rattle.pulldown_cmark.specs.Writer use before_space, escape, piece, special
+from Rattle.pulldown_cmark.crate.proofs.Events use some_below
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, take_next
+from native.List use
+    drop, drop-append_of_le, drop-length, get_elem?, length-take_of_le, take, take-append-drop, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub escape_append : (f : ℕ → List ℕ) (xs ys : List ℕ) → escape f (xs ++ ys) ≡ escape f xs ++ escape f ys
+escape_append _ [] _ = refl
+escape_append f (c ∷ r) ys =
+    ap (λ l. f c ++ l) (escape_append f r ys) ∙ sym (append_assoc (f c) (escape f r) (escape f ys))
+
+pub escape_one : (f : ℕ → List ℕ) (c : ℕ) → escape f [ c ] ≡ f c
+escape_one f c = append-nil (f c)
+
+pub plain : (body : Bool) (c : ℕ) → special body c ≡ false → piece body c ≡ [ c ]
+plain body c h = grind (h)
+
+pub special_small : (body : Bool) (c : ℕ) → special body c ≡ true → c < 128
+special_small body c h = grind (h)
+
+-- One more byte that stays as it is.
+pub escape_step_plain : (out out0 s : List ℕ) (body : Bool) (m i c : ℕ)
+    → m ≤ i → get_elem? s i ≡ Some c → special body c ≡ false
+    → out ++ drop m (take i s) ≡ out0 ++ escape (piece body) (take i s)
+    → out ++ drop m (take (i + 1) s) ≡ out0 ++ escape (piece body) (take (i + 1) s)
+escape_step_plain out out0 s body m i c le got sp h =
+    let below : i < length s = some_below s i c got in
+    let len : length (take i s) ≡ i = length-take_of_le i s (omega only (below)) in
+    let next = take_next s i got in
+    let d : drop m (take (i + 1) s) ≡ drop m (take i s) ++ [ c ] =
+        ap (drop m) next ∙ drop-append_of_le m (take i s) [ c ] (omega only (le, len)) in
+    let e : escape (piece body) (take (i + 1) s) ≡ escape (piece body) (take i s) ++ [ c ] =
+        ap (escape (piece body)) next ∙ escape_append (piece body) (take i s) [ c ]
+          ∙ ap (λ l. escape (piece body) (take i s) ++ l) (escape_one (piece body) c ∙ plain body c sp) in
+    ap (λ l. out ++ l) d ∙ sym (append_assoc out (drop m (take i s)) [ c ]) ∙ ap (λ l. l ++ [ c ]) h
+      ∙ append_assoc out0 (escape (piece body) (take i s)) [ c ] ∙ ap (λ l. out0 ++ l) (sym e)
+
+-- One more byte that becomes an entity: the bytes before it go out, then the entity.
+pub escape_step_special : (out out0 s : List ℕ) (body : Bool) (m i c : ℕ)
+    → get_elem? s i ≡ Some c
+    → out ++ drop m (take i s) ≡ out0 ++ escape (piece body) (take i s)
+    → ((out ++ drop m (take i s)) ++ piece body c) ++ drop (i + 1) (take (i + 1) s)
+      ≡ out0 ++ escape (piece body) (take (i + 1) s)
+escape_step_special out out0 s body m i c got h =
+    let below : i < length s = some_below s i c got in
+    let next = take_next s i got in
+    let len : length (take (i + 1) s) ≡ i + 1 = length-take_of_le (i + 1) s (omega only (below)) in
+    let gone : drop (i + 1) (take (i + 1) s) ≡ [] =
+        subst (λ k. drop k (take (i + 1) s) ≡ []) len (drop-length (take (i + 1) s)) in
+    let e : escape (piece body) (take (i + 1) s) ≡ escape (piece body) (take i s) ++ piece body c =
+        ap (escape (piece body)) next ∙ escape_append (piece body) (take i s) [ c ]
+          ∙ ap (λ l. escape (piece body) (take i s) ++ l) (escape_one (piece body) c) in
+    ap (λ l. ((out ++ drop m (take i s)) ++ piece body c) ++ l) gone ∙ append-nil _
+      ∙ ap (λ l. l ++ piece body c) h ∙ append_assoc out0 (escape (piece body) (take i s)) (piece body c)
+      ∙ ap (λ l. out0 ++ l) (sym e)
+
+-- What is left after the loop.
+pub escape_last : (out out0 s : List ℕ) (body : Bool) (m n : ℕ) → length s ≤ n
+    → out ++ drop m (take n s) ≡ out0 ++ escape (piece body) (take n s)
+    → out ++ drop m s ≡ out0 ++ escape (piece body) s
+escape_last out out0 s body m n le h =
+    let all : take n s ≡ s = take_of_length-le s le in
+    subst (λ l. out ++ drop m l ≡ out0 ++ escape (piece body) l) all h
+
+pub space_append : (xs ys : List ℕ) → before_space xs ≡ xs → before_space (xs ++ ys) ≡ xs ++ before_space ys
+space_append [] _ _ = refl
+space_append (c ∷ r) ys h = go (eqb c 32) refl (space_append r ys)
+  where
+    go : (b : Bool) → eqb c 32 ≡ b → (before_space r ≡ r → before_space (r ++ ys) ≡ r ++ before_space ys)
+        → before_space ((c ∷ r) ++ ys) ≡ (c ∷ r) ++ before_space ys
+    go true e _ = absurd (cc only (h, e))
+    go false e rest = let tail : before_space r ≡ r = cc only (h, e) in rw e (ap (λ l. c ∷ l) (rest tail))
+
+-- The scan for a space, one byte on.
+pub space_next : (b : List ℕ) (i c : ℕ) → get_elem? b i ≡ Some c → (c ≡ 32 → ⊥)
+    → before_space (take i b) ≡ take i b → before_space (take (i + 1) b) ≡ take (i + 1) b
+space_next b i c got not_space h =
+    let next = take_next b i got in
+    rw next (space_append (take i b) [ c ] h ∙ ap (λ l. take i b ++ l) (grind (not_space)))
+
+-- The scan stops at a space.
+pub space_found : (b : List ℕ) (i : ℕ) → get_elem? b i ≡ Some 32
+    → before_space (take i b) ≡ take i b → take i b ≡ before_space b
+space_found b i got h =
+    let whole : before_space (take i b ++ drop i b) ≡ take i b ++ before_space (drop i b) =
+        space_append (take i b) (drop i b) h in
+    let at : drop i b ≡ 32 ∷ drop (suc i) b = drop_at b i got in
+    sym (ap before_space (sym (take-append-drop i b)) ∙ whole ∙ ap (λ l. take i b ++ before_space l) at
+      ∙ append-nil (take i b))
+
+-- What `replacement` gives tells whether the byte is special.
+pub piece_nonempty : (body : Bool) (c : ℕ) → 0 < length (piece body c)
+piece_nonempty body c = grind
+
+pub rep_special : (b : Bool) (p r : List ℕ) → r ≡ cond b p [] → 0 < length r → (b ≡ true) × (r ≡ p)
+rep_special true _ _ h _ = (refl, h)
+rep_special false _ r h len = absurd (omega only (len, ap length h))
+
+pub rep_plain : (b : Bool) (p r : List ℕ) → r ≡ cond b p [] → length r ≤ 0 → 0 < length p → b ≡ false
+rep_plain true p r h len full = absurd (omega only (len, full, ap length h))
+rep_plain false _ _ _ _ _ = refl
